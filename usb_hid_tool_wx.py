@@ -1,12 +1,13 @@
-import sys
-import os
-import re
-import time
-import threading
 import ctypes
 import ctypes.wintypes as wt
 from datetime import datetime
+import json
+import os
 from pathlib import Path
+import re
+import sys
+import threading
+import time
 from typing import Literal
 import hid
 import wx
@@ -51,6 +52,7 @@ class HIDP_CAPS(ctypes.Structure):
         ("NumberInputDataIndices", wt.USHORT),
         ("NumberOutputButtonCaps", wt.USHORT),
         ("NumberOutputValueCaps", wt.USHORT),
+        ("NumberOutputDataIndices", wt.USHORT),
         ("NumberFeatureButtonCaps", wt.USHORT),
         ("NumberFeatureValueCaps", wt.USHORT),
         ("NumberFeatureDataIndices", wt.USHORT),
@@ -370,18 +372,29 @@ class USBHIDFrame(wx.Frame):
         wx.WXK_END,
     }
 
+    BASE_WINDOW_SIZE = wx.Size(760, 660)
+
     def __init__(self, app_version: str = ""):
         base_title = "USB HID Tool"
         window_title = f"{base_title} {app_version}".strip() if app_version else base_title
-        super().__init__(None, title=window_title, size=wx.Size(840, 720))
+        # 設定基礎視窗尺寸與最小尺寸，動態 command_type 列變動時再依高度增量調整
+        super().__init__(None, title=window_title, size=self.BASE_WINDOW_SIZE)
+        self.SetMinSize(wx.Size(760, 560))
 
         self.dev: hid.device | None = None
         self.connected_path = None
         self.monitor_thread: USBGlobalMonitorThread | None = None
         self.interrupt_thread: USBInterruptReadThread | None = None
         self.device_info_list: list[dict] = []
-        self.cmd_list: list[tuple[str, str]] = []  # [(cmd_name, hex_str), ...]
+        # 分組式 JSON 命令資料 {command_type: [{"command_name": ..., "command_hex": ...}, ...]}
+        self.grouped_cmd_data: dict[str, list[dict[str, str]]] = {}
+        # 動態生成的每列元件 [{"type": ..., "checkbox": ..., "combo": ..., "commands": ...}, ...]
+        self.dynamic_cmd_rows: list[dict] = []
+        # 記錄使用者最後挑選的單筆命令 (cmd_type, cmd_name, cmd_hex) 供 Run One 使用
+        self.active_single_cmd: tuple[str, str, str] | None = None
         self.stop_requested = False  # 控制 Run All 中止標記
+        self.is_batch_running = False  # 控制單筆/批次執行期間的 UI 鎖定狀態
+        self._ui_initialized = False  # 避免建構期間各區塊尚未齊全時提前觸發視窗重算
 
         # 動態 Report 長度紀錄 (由 HIDP_CAPS 決定)
         self.dev_caps_i_len = 0
@@ -450,17 +463,21 @@ class USBHIDFrame(wx.Frame):
 
     def initUI(self):
         """建立主視窗面板與區塊化佈局"""
-        main_panel = wx.Panel(self)
+        self.main_panel = wx.Panel(self)
         main_sizer = wx.BoxSizer(wx.VERTICAL)
 
-        # 依功能區塊獨立構建 UI 元件
-        main_sizer.Add(self._build_device_section(main_panel), 0, wx.EXPAND | wx.ALL, 5)
-        main_sizer.Add(self._build_cmd_section(main_panel), 0, wx.EXPAND | wx.ALL, 5)
-        main_sizer.Add(self._build_data_section(main_panel), 0, wx.EXPAND | wx.ALL, 5)
-        main_sizer.Add(self._build_action_section(main_panel), 0, wx.EXPAND | wx.ALL, 5)
-        main_sizer.Add(self._build_log_section(main_panel), 1, wx.EXPAND | wx.ALL, 5)
+        # 所有區塊統一由 main_sizer 控管左右邊距 (4px)，區塊內部元件僅設上下邊距 (2px) 以確保左緣完全切齊
+        main_sizer.Add(self._build_device_section(self.main_panel), 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 4)
+        main_sizer.Add(self._build_cmd_section(self.main_panel), 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 4)
+        main_sizer.Add(self._build_data_section(self.main_panel), 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 4)
+        main_sizer.Add(self._build_action_section(self.main_panel), 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 4)
+        main_sizer.Add(self._build_log_section(self.main_panel), 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
 
-        main_panel.SetSizer(main_sizer)
+        self.main_panel.SetSizer(main_sizer)
+
+        # 所有區塊建構完成後再啟用動態自適應並執行完整排版
+        self._ui_initialized = True
+        self._render_empty_dynamic_placeholder()
 
         # 視窗關閉事件綁定
         self.Bind(wx.EVT_CLOSE, self.on_close)
@@ -471,13 +488,18 @@ class USBHIDFrame(wx.Frame):
         # 啟動時自動掃描一次裝置
         self.refresh_devices()
 
+        # 確保主面板與視窗完整套用尺寸
+        self.main_panel.Layout()
+        self.Layout()
+
     # ---------------------------------------------------------------------------
     # UI 區塊建構子與事件綁定
     # ---------------------------------------------------------------------------
     def _build_device_section(self, parent):
-        """1. 裝置選擇與連線控制區塊"""
-        sizer = wx.BoxSizer(wx.HORIZONTAL)
+        """1. 裝置選擇、連線控制與中斷傳輸監聽區塊"""
+        v_sizer = wx.BoxSizer(wx.VERTICAL)
 
+        top_sizer = wx.BoxSizer(wx.HORIZONTAL)
         self.refresh_btn = wx.Button(parent, label="Refresh")
         self.refresh_btn.Bind(wx.EVT_BUTTON, self.on_btn_refresh)
 
@@ -486,46 +508,46 @@ class USBHIDFrame(wx.Frame):
         self.connect_btn = wx.Button(parent, label="Connect")
         self.connect_btn.Bind(wx.EVT_BUTTON, self.on_btn_connect)
 
-        sizer.Add(self.refresh_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        sizer.Add(self.device_combo, 1, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        sizer.Add(self.connect_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        return sizer
+        top_sizer.Add(self.refresh_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        top_sizer.Add(self.device_combo, 1, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        top_sizer.Add(self.connect_btn, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+
+        # Refresh 下一排：中斷傳輸獨立功能說明與監聽按鈕
+        interrupt_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.interrupt_hint = wx.StaticText(
+            parent,
+            label="提醒：若 USB HID 裝置不支援控制 (Control) 傳輸，請改用中斷 (Interrupt) 傳輸來抓取資料",
+        )
+        self.interrupt_btn = wx.Button(parent, label="開始監聽 USB HID 中斷傳輸")
+        self.interrupt_btn.Bind(wx.EVT_BUTTON, self.on_btn_toggle_interrupt)
+        self.interrupt_btn.Enable(False)
+
+        interrupt_sizer.Add(self.interrupt_hint, 1, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        interrupt_sizer.Add(self.interrupt_btn, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+
+        v_sizer.Add(top_sizer, 0, wx.EXPAND)
+        v_sizer.Add(interrupt_sizer, 0, wx.EXPAND)
+        return v_sizer
 
     def _build_cmd_section(self, parent):
-        """2. 命令清單載入、自動批次執行與 4 個 CheckBox 選擇區塊"""
+        """2. 命令清單載入、動態 command_type 列、批次勾選與 Run One/All/Stop 區塊"""
         v_sizer = wx.BoxSizer(wx.VERTICAL)
 
-        # 第一排：檔案載入與 Run/Stop 按鈕
-        r1_sizer = wx.BoxSizer(wx.HORIZONTAL)
-
+        # 第一排：檔案載入按鈕與目前載入檔案狀態顯示
+        top_sizer = wx.BoxSizer(wx.HORIZONTAL)
         self.load_cmd_btn = wx.Button(parent, label="Load CMD List")
         self.load_cmd_btn.Bind(wx.EVT_BUTTON, self.on_btn_load_cmd)
 
-        self.cmd_combo = wx.ComboBox(parent, style=wx.CB_READONLY)
-        self.cmd_combo.Append("-- 請先載入命令清單 --")
-        self.cmd_combo.SetSelection(0)
-        self.cmd_combo.Bind(wx.EVT_COMBOBOX, self.on_cmd_selected)
-        self.cmd_combo.Enable(False)
+        self.cmd_file_label = wx.StaticText(parent, label="-- 請先載入命令清單 (JSON) --")
+        top_sizer.Add(self.load_cmd_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        top_sizer.Add(self.cmd_file_label, 1, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
 
-        self.run_one_btn = wx.Button(parent, label="Run One", size=wx.Size(70, -1))
-        self.run_one_btn.Bind(wx.EVT_BUTTON, self.on_btn_run_one)
-        self.run_one_btn.Enable(False)
+        # 動態區：未載入清單時維持空高度（0 列），載入後依有效 command_type 數量自動產生每排 (wx.CheckBox + wx.ComboBox)
+        self.dynamic_cmd_panel = wx.Panel(parent)
+        self.dynamic_cmd_sizer = wx.BoxSizer(wx.VERTICAL)
+        self.dynamic_cmd_panel.SetSizer(self.dynamic_cmd_sizer)
 
-        self.run_all_btn = wx.Button(parent, label="Run All", size=wx.Size(70, -1))
-        self.run_all_btn.Bind(wx.EVT_BUTTON, self.on_btn_run_all)
-        self.run_all_btn.Enable(False)
-
-        self.stop_run_btn = wx.Button(parent, label="Stop", size=wx.Size(70, -1))
-        self.stop_run_btn.Bind(wx.EVT_BUTTON, self.on_btn_stop_run)
-        self.stop_run_btn.Enable(False)
-
-        r1_sizer.Add(self.load_cmd_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r1_sizer.Add(self.cmd_combo, 1, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r1_sizer.Add(self.run_one_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r1_sizer.Add(self.run_all_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r1_sizer.Add(self.stop_run_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-
-        # 第二排：Run One / Run All 執行項目勾選框 (CheckBoxes)
+        # 批次執行項目勾選框 (CheckBoxes) 與間隔時間
         r2_sizer = wx.BoxSizer(wx.HORIZONTAL)
         lbl_batch = wx.StaticText(parent, label="批次執行項目：")
 
@@ -539,43 +561,210 @@ class USBHIDFrame(wx.Frame):
         self.action_delay_input.SetMaxLength(5)
         self.bind_digits_only(self.action_delay_input)
 
-        r2_sizer.Add(lbl_batch, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r2_sizer.Add(self.chk_set_feature, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r2_sizer.Add(self.chk_get_feature, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r2_sizer.Add(self.chk_set_report, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r2_sizer.Add(self.chk_get_report, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r2_sizer.Add(action_delay_label, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r2_sizer.Add(self.action_delay_input, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
+        r2_sizer.Add(lbl_batch, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        r2_sizer.Add(self.chk_set_feature, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        r2_sizer.Add(self.chk_get_feature, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        r2_sizer.Add(self.chk_set_report, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        r2_sizer.Add(self.chk_get_report, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        r2_sizer.Add(action_delay_label, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        r2_sizer.Add(self.action_delay_input, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
 
-        # 第三排：中斷傳輸提示說明與背景監聽切換按鈕
-        r3_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        self.interrupt_hint = wx.StaticText(
-            parent,
-            label="提醒：若USB裝置不支援控制傳輸(Control Transfer)，請改用中斷傳輸(Interrupt Transfer)來抓取資料",
-        )
-        self.interrupt_btn = wx.Button(parent, label="開始監聽 USB HID 中斷傳輸")
-        self.interrupt_btn.Bind(wx.EVT_BUTTON, self.on_btn_toggle_interrupt)
-        self.interrupt_btn.Enable(False)
+        # 「批次執行項目」下方獨立一排：Run One / Run All / Stop 按鈕（向左對齊）
+        run_btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
 
-        r3_sizer.Add(self.interrupt_hint, 1, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r3_sizer.Add(self.interrupt_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
+        self.run_one_btn = wx.Button(parent, label="Run One", size=wx.Size(75, -1))
+        self.run_one_btn.Bind(wx.EVT_BUTTON, self.on_btn_run_one)
+        self.run_one_btn.Enable(False)
 
-        v_sizer.Add(r1_sizer, 0, wx.EXPAND)
+        self.run_all_btn = wx.Button(parent, label="Run All", size=wx.Size(75, -1))
+        self.run_all_btn.Bind(wx.EVT_BUTTON, self.on_btn_run_all)
+        self.run_all_btn.Enable(False)
+
+        self.stop_run_btn = wx.Button(parent, label="Stop", size=wx.Size(75, -1))
+        self.stop_run_btn.Bind(wx.EVT_BUTTON, self.on_btn_stop_run)
+        self.stop_run_btn.Enable(False)
+
+        run_btn_sizer.Add(self.run_one_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        run_btn_sizer.Add(self.run_all_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        run_btn_sizer.Add(self.stop_run_btn, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+
+        v_sizer.Add(top_sizer, 0, wx.EXPAND)
+        v_sizer.Add(self.dynamic_cmd_panel, 0, wx.EXPAND)
         v_sizer.Add(r2_sizer, 0, wx.EXPAND)
-        v_sizer.Add(r3_sizer, 0, wx.EXPAND)
+        v_sizer.Add(run_btn_sizer, 0, wx.EXPAND)
         return v_sizer
+
+    def _auto_fit_window(self, prev_panel_height: int = 0):
+        """依動態 command_type 面板的高度變化量調整整個視窗高度，保留底部 Log 區塊空間"""
+        if not getattr(self, "_ui_initialized", False):
+            return
+
+        # 先讓動態面板本身完成內部 Sizer 計算
+        self.dynamic_cmd_panel.Layout()
+
+        # 未載入動態列時維持基礎視窗大小
+        if not self.dynamic_cmd_rows:
+            self.dynamic_cmd_panel.SetMinSize(wx.Size(-1, 0))
+            self.dynamic_cmd_panel.SetSize(wx.Size(-1, 0))
+            self.SetSize(self.BASE_WINDOW_SIZE)
+            if hasattr(self, "main_panel") and self.main_panel:
+                self.main_panel.Layout()
+                self.main_panel.Refresh()
+            self.Layout()
+            return
+
+        # 計算新增動態列後的實際面板高度，並以「高度增量」撐大視窗，避免壓縮下方 Log 區塊
+        new_panel_height = self.dynamic_cmd_sizer.GetMinSize().GetHeight()
+        self.dynamic_cmd_panel.SetMinSize(wx.Size(-1, new_panel_height))
+
+        delta_h = max(0, new_panel_height - max(0, prev_panel_height))
+        cur_w, cur_h = self.GetSize().GetWidth(), self.GetSize().GetHeight()
+        target_w = max(cur_w, self.BASE_WINDOW_SIZE.GetWidth())
+        target_h = max(self.BASE_WINDOW_SIZE.GetHeight(), cur_h + delta_h)
+
+        # 限制最大高度不超過目前螢幕工作區，避免視窗超出螢幕底部
+        display_idx = wx.Display.GetFromWindow(self)
+        if display_idx == wx.NOT_FOUND:
+            display_idx = 0
+        client_area = wx.Display(display_idx).GetClientArea()
+        max_h = max(self.BASE_WINDOW_SIZE.GetHeight(), client_area.GetHeight() - 10)
+        target_h = min(target_h, max_h)
+
+        # 凍結重繪並調整視窗大小，再強制整頁重新 Layout，避免子元件座標殘留導致裁切
+        self.Freeze()
+        try:
+            self.SetSize(wx.Size(target_w, target_h))
+            if hasattr(self, "main_panel") and self.main_panel:
+                self.main_panel.Layout()
+                self.main_panel.Refresh()
+            self.Layout()
+        finally:
+            self.Thaw()
+
+    def _render_empty_dynamic_placeholder(self):
+        """尚未載入分組 JSON 時將動態 command_type 區設為空（0 列）並保留排版位置"""
+        self.dynamic_cmd_rows.clear()
+        self.dynamic_cmd_panel.DestroyChildren()
+        self.dynamic_cmd_sizer.Clear()
+        self._auto_fit_window(prev_panel_height=0)
+
+    def _reset_all_dynamic_combos_to_placeholder(self):
+        """將所有分類 ComboBox 重置回 index 0（尚未選取提示項）並清除目前單筆選取狀態"""
+        for row in self.dynamic_cmd_rows:
+            combo: wx.ComboBox = row["combo"]
+            if combo.GetCount() > 0:
+                combo.SetSelection(0)
+        self.active_single_cmd = None
+
+    @staticmethod
+    def _format_dynamic_checkbox_label(cmd_type: str, cmd_count: int, checked: bool) -> str:
+        """依分類命令筆數與勾選狀態產生 CheckBox 標籤文字"""
+        if checked:
+            return f"{cmd_type} (列入 Run All: {cmd_count} 筆)"
+        return f"{cmd_type} (不列入 Run All)"
+
+    def _sync_dynamic_checkbox_label(self, row_info: dict):
+        """同步更新單一 command_type CheckBox 的說明文字"""
+        chk: wx.CheckBox = row_info["checkbox"]
+        cmd_type: str = row_info["type"]
+        cmd_count = len(row_info["commands"])
+        chk.SetLabel(self._format_dynamic_checkbox_label(cmd_type, cmd_count, chk.IsChecked()))
+
+    def _rebuild_dynamic_cmd_rows(self, grouped_data: dict[str, list[dict[str, str]]]):
+        """依 JSON 的 command_type 鍵值動態建立 CheckBox + ComboBox 每一列（index 0 為提示文字）"""
+        prev_panel_height = max(0, self.dynamic_cmd_panel.GetSize().GetHeight())
+        self.dynamic_cmd_rows.clear()
+        self.dynamic_cmd_panel.DestroyChildren()
+        self.dynamic_cmd_sizer.Clear()
+
+        for cmd_type, cmd_items in grouped_data.items():
+            if not cmd_items:
+                continue
+
+            row_sizer = wx.BoxSizer(wx.HORIZONTAL)
+
+            chk_label = self._format_dynamic_checkbox_label(cmd_type, len(cmd_items), True)
+            chk = wx.CheckBox(self.dynamic_cmd_panel, label=chk_label, size=wx.Size(215, -1))
+            chk.SetValue(True)
+
+            combo = wx.ComboBox(self.dynamic_cmd_panel, style=wx.CB_READONLY)
+            combo.Append(f"尚未選取 {cmd_type} 任一命令")
+            for idx, item in enumerate(cmd_items, 1):
+                combo.Append(f"#{idx} {item['command_name']}")
+            combo.SetSelection(0)
+
+            row_info = {
+                "type": cmd_type,
+                "checkbox": chk,
+                "combo": combo,
+                "commands": cmd_items,
+            }
+            self.dynamic_cmd_rows.append(row_info)
+
+            def _on_chk(evt: wx.CommandEvent, info: dict = row_info):
+                self._on_dynamic_checkbox_toggled(evt, info)
+
+            def _on_cmb(evt: wx.CommandEvent, info: dict = row_info):
+                self._on_dynamic_combo_selected(evt, info)
+
+            chk.Bind(wx.EVT_CHECKBOX, _on_chk)
+            combo.Bind(wx.EVT_COMBOBOX, _on_cmb)
+
+            row_sizer.Add(chk, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+            row_sizer.Add(combo, 1, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+            self.dynamic_cmd_sizer.Add(row_sizer, 0, wx.EXPAND)
+
+        self._auto_fit_window(prev_panel_height=prev_panel_height)
+
+        # 載入 JSON 尚未選取任何命令，不更動 active_single_cmd 與 hex_input
+        self.active_single_cmd = None
+
+    def _on_dynamic_checkbox_toggled(self, event: wx.CommandEvent, row_info: dict):
+        """勾選 command_type CheckBox 時更新說明文字並同步 Run All 可用狀態"""
+        self._sync_dynamic_checkbox_label(row_info)
+        self.update_ui_state(preserve_checkboxes=True)
+        event.Skip()
+
+    def _on_dynamic_combo_selected(self, event: wx.CommandEvent, row_info: dict):
+        """
+        挑選某個 command_type 下的命令時：
+        - 將其他分類的 ComboBox 自動重置回 index 0
+        - 更新 active_single_cmd 與 hex_input
+        """
+        sel_idx = row_info["combo"].GetSelection()
+        commands = row_info["commands"]
+
+        # 若使用者選回 index 0（尚未選取提示項）
+        if sel_idx <= 0 or not commands:
+            self.active_single_cmd = None
+            event.Skip()
+            return
+
+        cmd_idx = sel_idx - 1
+        if 0 <= cmd_idx < len(commands):
+            # 將其他分類的 ComboBox 重置回 index 0
+            for other_row in self.dynamic_cmd_rows:
+                if other_row is not row_info and other_row["combo"].GetCount() > 0:
+                    other_row["combo"].SetSelection(0)
+
+            cmd_item = commands[cmd_idx]
+            cmd_name = cmd_item["command_name"]
+            cmd_hex = cmd_item["command_hex"]
+            self.active_single_cmd = (row_info["type"], cmd_name, cmd_hex)
+            self.hex_input.SetValue(cmd_hex)
+        event.Skip()
 
     def _build_data_section(self, parent):
         """3. HEX 資料輸入與 Report ID 自動轉置設定區塊"""
         sizer = wx.BoxSizer(wx.VERTICAL)
 
         self.input_label = wx.StaticText(parent, label="HEX 資料輸入 (未滿長度自動補 0x00，超過則阻擋)")
-        sizer.Add(self.input_label, 0, wx.ALL, 5)
+        sizer.Add(self.input_label, 0, wx.TOP | wx.BOTTOM, 2)
 
         self.hex_input = wx.TextCtrl(parent, style=wx.TE_MULTILINE | wx.TE_BESTWRAP, size=wx.Size(-1, 36))
         self.hex_input.SetHint("例如: 00 01 02 03 或 06 06 00 05 5A 02 00 23 2F")
         self.bind_hex_only(self.hex_input, allow_space=True)
-        sizer.Add(self.hex_input, 0, wx.EXPAND | wx.ALL, 5)
+        sizer.Add(self.hex_input, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, 2)
 
         convert_sizer = wx.BoxSizer(wx.HORIZONTAL)
         self.chk_auto_convert = wx.CheckBox(parent, label="啟用 Get Report 封包自動轉換 Report ID:")
@@ -590,13 +779,13 @@ class USBHIDFrame(wx.Frame):
         self.chk_clear_airoha = wx.CheckBox(parent, label="清除 Airoha 系統類通知封包(Airoha IC 建議勾選)")
         self.chk_clear_airoha.SetValue(True)
 
-        convert_sizer.Add(self.chk_auto_convert, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        convert_sizer.Add(convert_label, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 2)
-        convert_sizer.Add(self.get_report_id_input, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        convert_sizer.AddSpacer(15)
-        convert_sizer.Add(self.chk_clear_airoha, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
+        convert_sizer.Add(self.chk_auto_convert, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        convert_sizer.Add(convert_label, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        convert_sizer.Add(self.get_report_id_input, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        convert_sizer.AddSpacer(10)
+        convert_sizer.Add(self.chk_clear_airoha, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
 
-        sizer.Add(convert_sizer, 0, wx.EXPAND | wx.ALL, 2)
+        sizer.Add(convert_sizer, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, 2)
         return sizer
 
     def _build_action_section(self, parent):
@@ -615,8 +804,10 @@ class USBHIDFrame(wx.Frame):
         self.get_report_btn = wx.Button(parent, label="Get Report")
         self.get_report_btn.Bind(wx.EVT_BUTTON, self.on_btn_get_report)
 
-        for btn in [self.set_feature_btn, self.get_feature_btn, self.set_report_btn, self.get_report_btn]:
-            sizer.Add(btn, 1, wx.ALL, 5)
+        btn_list = [self.set_feature_btn, self.get_feature_btn, self.set_report_btn, self.get_report_btn]
+        for idx, btn in enumerate(btn_list):
+            flag = wx.TOP | wx.BOTTOM | (wx.RIGHT if idx < len(btn_list) - 1 else 0)
+            sizer.Add(btn, 1, flag, 4)
 
         return sizer
 
@@ -634,14 +825,14 @@ class USBHIDFrame(wx.Frame):
         self.chk_big_endian = wx.CheckBox(parent, label="長度欄位大小數值為 Big-Endian 排列")
         self.chk_big_endian.SetValue(False)  # 預設 Little-Endian
 
-        self.chk_decode_ascii = wx.CheckBox(parent, label="轉換資料欄位數值為文字(非 ASCII 可列印字元則以中點 · 替代)")
+        self.chk_decode_ascii = wx.CheckBox(parent, label="轉換資料欄位為 ASCII 文字(非可列印字元以 · 替代)")
         self.chk_decode_ascii.SetValue(False)  # 預設關閉
 
-        r1_sizer.Add(self.chk_enable_highlight, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r1_sizer.AddSpacer(15)
-        r1_sizer.Add(self.chk_big_endian, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r1_sizer.AddSpacer(15)
-        r1_sizer.Add(self.chk_decode_ascii, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
+        r1_sizer.Add(self.chk_enable_highlight, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        r1_sizer.AddSpacer(10)
+        r1_sizer.Add(self.chk_big_endian, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        r1_sizer.AddSpacer(10)
+        r1_sizer.Add(self.chk_decode_ascii, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
 
         # 第二排：偏移量與長度的參數輸入框
         r2_sizer = wx.BoxSizer(wx.HORIZONTAL)
@@ -661,22 +852,22 @@ class USBHIDFrame(wx.Frame):
         self.txt_payload_offset.SetMaxLength(2)
         self.bind_digits_only(self.txt_payload_offset)
 
-        r2_sizer.Add(lbl_len_offset, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r2_sizer.Add(self.txt_len_offset, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
+        r2_sizer.Add(lbl_len_offset, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        r2_sizer.Add(self.txt_len_offset, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
         r2_sizer.AddSpacer(10)
 
-        r2_sizer.Add(lbl_len_length, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r2_sizer.Add(self.txt_len_length, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
+        r2_sizer.Add(lbl_len_length, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        r2_sizer.Add(self.txt_len_length, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
         r2_sizer.AddSpacer(10)
 
-        r2_sizer.Add(lbl_payload_offset, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r2_sizer.Add(self.txt_payload_offset, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
+        r2_sizer.Add(lbl_payload_offset, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        r2_sizer.Add(self.txt_payload_offset, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
 
         # 第三排：封包高亮設定快速鍵按鈕
         r3_sizer = wx.BoxSizer(wx.HORIZONTAL)
 
         lbl_highlight_shortcut = wx.StaticText(parent, label="高亮設定快速鍵：")
-        r3_sizer.Add(lbl_highlight_shortcut, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
+        r3_sizer.Add(lbl_highlight_shortcut, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
 
         self.apply_airoha_usb_btn = wx.Button(parent, label="Airoha USB")
         self.apply_airoha_usb_btn.Bind(wx.EVT_BUTTON, self.on_btn_apply_airoha_usb)
@@ -687,15 +878,15 @@ class USBHIDFrame(wx.Frame):
         self.apply_valkyrie_t3_btn = wx.Button(parent, label="Valkyrie T3")
         self.apply_valkyrie_t3_btn.Bind(wx.EVT_BUTTON, self.on_btn_apply_valkyrie_t3)
 
-        r3_sizer.Add(self.apply_airoha_usb_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r3_sizer.Add(self.apply_airoha_race_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r3_sizer.Add(self.apply_valkyrie_t3_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
+        r3_sizer.Add(self.apply_airoha_usb_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        r3_sizer.Add(self.apply_airoha_race_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        r3_sizer.Add(self.apply_valkyrie_t3_btn, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
 
         # 第四排：Log 標題與 Clear / Save 按鈕
         r4_sizer = wx.BoxSizer(wx.HORIZONTAL)
 
         lbl_log = wx.StaticText(parent, label="輸出日誌：")
-        r4_sizer.Add(lbl_log, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
+        r4_sizer.Add(lbl_log, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
         r4_sizer.AddStretchSpacer(1)
 
         self.clear_log_btn = wx.Button(parent, label="Clear Log")
@@ -704,26 +895,31 @@ class USBHIDFrame(wx.Frame):
         self.save_log_btn = wx.Button(parent, label="Save Log")
         self.save_log_btn.Bind(wx.EVT_BUTTON, self.on_btn_save_log)
 
-        r4_sizer.Add(self.clear_log_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
-        r4_sizer.Add(self.save_log_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
+        r4_sizer.Add(self.clear_log_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        r4_sizer.Add(self.save_log_btn, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
 
         # 組裝主 Sizer
-        sizer.Add(r1_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 2)
-        sizer.Add(r2_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 2)
-        sizer.Add(r3_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 2)
-        sizer.Add(r4_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 2)
+        sizer.Add(r1_sizer, 0, wx.EXPAND)
+        sizer.Add(r2_sizer, 0, wx.EXPAND)
+        sizer.Add(r3_sizer, 0, wx.EXPAND)
+        sizer.Add(r4_sizer, 0, wx.EXPAND)
 
-        # Log 文字顯示區域 (RichTextCtrl)
-        self.log_text = rt.RichTextCtrl(parent, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.HSCROLL)
+        # Log 文字顯示區域 (RichTextCtrl)，放大最小高度並預留頂部邊距避免首行被裁切
+        self.log_text = rt.RichTextCtrl(
+            parent,
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.HSCROLL,
+            size=wx.Size(-1, 210),
+        )
+        self.log_text.SetMinSize(wx.Size(-1, 200))
+
+        # 直接對 RichTextCtrl 設定 Margins
+        self.log_text.SetMargins(4, 0)
 
         font = wx.Font(10, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
         font.SetFaceName("Consolas")  # 設定字型為等寬字型
         self.log_text.SetFont(font)
 
-        # 直接對 RichTextCtrl 設定 Margins
-        self.log_text.SetMargins(1, 1)
-
-        sizer.Add(self.log_text, 1, wx.EXPAND | wx.ALL, 5)
+        sizer.Add(self.log_text, 1, wx.EXPAND | wx.TOP | wx.BOTTOM, 2)
         return sizer
 
     # ---------------------------------------------------------------------------
@@ -905,6 +1101,7 @@ class USBHIDFrame(wx.Frame):
             return
 
         self.stop_requested = True  # 若正在 Run All 亦一併中斷
+        self.is_batch_running = False
         self.stop_interrupt_monitor(log_msg=False, reopen_dev=False)
 
         if self.monitor_thread:
@@ -943,11 +1140,15 @@ class USBHIDFrame(wx.Frame):
         統一處理 RichTextCtrl 的日誌寫入流程：
         1. 強制將游標移至最末端 (防止滑鼠選取文字後寫入位置錯亂)
         2. 執行寫入邏輯
-        3. 自動捲動視窗至最新一行
+        3. 捲動至最新內容，並向上留出捲動緩衝避免頂部首行被半截裁切
         """
         self.log_text.SetInsertionPointEnd()
         write_func()
-        self.log_text.ShowPosition(self.log_text.GetLastPosition())
+        last_pos = self.log_text.GetLastPosition()
+        self.log_text.ShowPosition(last_pos)
+        self.log_text.ScrollIntoView(last_pos, wx.WXK_END)
+        if self.log_text.GetScrollPos(wx.VERTICAL) > 0:
+            self.log_text.ScrollLines(-1)
 
     def log(self, message):
         """輸出標準日誌 (預設黑色)"""
@@ -1100,20 +1301,32 @@ class USBHIDFrame(wx.Frame):
         except Exception as e:
             wx.MessageBox(f"儲存檔案失敗:\n{e}", "錯誤", wx.OK | wx.ICON_ERROR, self)
 
-    def update_ui_state(self, preserve_checkboxes=False):
-        """根據連線狀態、裝置 CAPS 長度與 CMD 列表，動態控制按鈕與 CheckBox 開關與勾選狀態"""
-        is_connected = self.dev is not None
-        has_commands = len(self.cmd_list) > 0
+    def _has_any_checked_cmd_type(self) -> bool:
+        """檢查是否有至少一個 command_type CheckBox 被勾選且含有有效命令"""
+        return any(row["checkbox"].IsChecked() and len(row["commands"]) > 0 for row in self.dynamic_cmd_rows)
 
-        self.load_cmd_btn.Enable(is_connected)
-        self.action_delay_input.Enable(is_connected)
-        self.interrupt_btn.Enable(is_connected)
+    def _set_dynamic_rows_enabled(self, enabled: bool):
+        """同步啟用/停用所有動態產生的 CheckBox 與 ComboBox"""
+        for row in self.dynamic_cmd_rows:
+            has_cmds = len(row["commands"]) > 0
+            row["checkbox"].Enable(enabled and has_cmds)
+            row["combo"].Enable(enabled and has_cmds)
+
+    def update_ui_state(self, preserve_checkboxes=False):
+        """根據連線狀態、裝置 CAPS 長度與分組 CMD 列表，動態控制按鈕與 CheckBox 開關與勾選狀態"""
+        is_connected = self.dev is not None
+        has_checked_group = self._has_any_checked_cmd_type()
+
+        self.load_cmd_btn.Enable(is_connected and not self.is_batch_running)
+        self.action_delay_input.Enable(is_connected and not self.is_batch_running)
+        self.interrupt_btn.Enable(is_connected and not self.is_batch_running)
 
         if not is_connected:
             if self.interrupt_thread is not None:
                 self.stop_interrupt_monitor(log_msg=False, reopen_dev=False)
             self.interrupt_btn.SetLabel("開始監聽 USB HID 中斷傳輸")
 
+            self._set_dynamic_rows_enabled(False)
             self.run_one_btn.Enable(False)
             self.run_all_btn.Enable(False)
             self.stop_run_btn.Enable(False)
@@ -1138,18 +1351,18 @@ class USBHIDFrame(wx.Frame):
         has_i = self.dev_caps_i_len > 0
 
         # Set / Get Feature (對應 F)
-        self.set_feature_btn.Enable(has_f)
-        self.get_feature_btn.Enable(has_f)
-        self.chk_set_feature.Enable(has_f)
-        self.chk_get_feature.Enable(has_f)
+        self.set_feature_btn.Enable(has_f and not self.is_batch_running)
+        self.get_feature_btn.Enable(has_f and not self.is_batch_running)
+        self.chk_set_feature.Enable(has_f and not self.is_batch_running)
+        self.chk_get_feature.Enable(has_f and not self.is_batch_running)
 
         # Set Report (對應 O)
-        self.set_report_btn.Enable(has_o)
-        self.chk_set_report.Enable(has_o)
+        self.set_report_btn.Enable(has_o and not self.is_batch_running)
+        self.chk_set_report.Enable(has_o and not self.is_batch_running)
 
         # Get Report (對應 I)
-        self.get_report_btn.Enable(has_i)
-        self.chk_get_report.Enable(has_i)
+        self.get_report_btn.Enable(has_i and not self.is_batch_running)
+        self.chk_get_report.Enable(has_i and not self.is_batch_running)
 
         # 只有在 preserve_checkboxes=False 時才重新設定勾選狀態
         if not preserve_checkboxes:
@@ -1159,75 +1372,108 @@ class USBHIDFrame(wx.Frame):
             self.chk_get_report.SetValue(has_i)
 
         can_convert = has_o and has_i
-        self.chk_auto_convert.Enable(can_convert)
+        self.chk_auto_convert.Enable(can_convert and not self.is_batch_running)
         if not preserve_checkboxes:
             self.chk_auto_convert.SetValue(can_convert)
 
-        self.get_report_id_input.Enable(can_convert and self.chk_auto_convert.IsChecked())
+        self.get_report_id_input.Enable(can_convert and self.chk_auto_convert.IsChecked() and not self.is_batch_running)
 
         # 連線狀態下啟用 Airoha 清除 CheckBox
-        self.chk_clear_airoha.Enable(True)
+        self.chk_clear_airoha.Enable(not self.is_batch_running)
 
         any_valid_caps = has_f or has_o or has_i
-        self.run_one_btn.Enable(any_valid_caps)
-        self.run_all_btn.Enable(any_valid_caps and has_commands)
+        self._set_dynamic_rows_enabled(not self.is_batch_running)
+        self.run_one_btn.Enable(any_valid_caps and not self.is_batch_running)
+        self.run_all_btn.Enable(any_valid_caps and has_checked_group and not self.is_batch_running)
+        self.stop_run_btn.Enable(self.is_batch_running and not self.stop_requested)
 
     @staticmethod
-    def _parse_and_validate_cmd_line(line: str) -> tuple[bool, str, tuple[str, str] | None]:
+    def _validate_grouped_json(raw_obj: object) -> tuple[dict[str, list[dict[str, str]]], list[str]]:
         """
-        驗證單行命令格式是否符合 [Name],[Command]：
-        - 整行須以 '[' 開頭、']' 結尾，且僅含一組 '],[' 分隔
-        - Name：不可為空白，且須為 ASCII 可列印字元 (0x20 ~ 0x7E)
-        - Command：不可為空白，僅允許 HEX (0-9, A-F, a-f) 與空白字元，且移除空白後字元數為偶數
+        驗證分組式 JSON 結構 {"command_type": [{"command_name": ..., "command_hex": ...}, ...]}
+        無任何有效命令的 command_type 不納入回傳字典，不建立對應 UI 列。
         """
-        if not (line.startswith("[") and line.endswith("]")):
-            return False, "整行必須以 '[' 開頭並以 ']' 結尾（檢查括號或同一行是否有多組命令）", None
+        errors: list[str] = []
+        valid_groups: dict[str, list[dict[str, str]]] = {}
 
-        inner = line[1:-1]
-        if "],[" not in inner:
-            return False, "缺少合法的 '],[' 分隔符", None
+        if not isinstance(raw_obj, dict):
+            errors.append('JSON 最外層必須為物件格式 { "command_type": [ ... ] }。')
+            return valid_groups, errors
 
-        parts = inner.split("],[")
-        if len(parts) != 2:
-            return False, f"偵測到 {len(parts) - 1} 組 '],[' 分隔符（每行僅允許一組 [Name],[Command]）", None
+        if not raw_obj:
+            errors.append("JSON 內容為空，未定義任何 command_type。")
+            return valid_groups, errors
 
-        cmd_name = parts[0].strip()
-        cmd_hex_raw = parts[1].strip()
+        for cmd_type, items in raw_obj.items():
+            type_name = str(cmd_type).strip()
+            if not type_name:
+                errors.append("發現空白的 command_type 鍵值，已略過。")
+                continue
 
-        if not cmd_name:
-            return False, "Name 不可為空白", None
+            if not isinstance(items, list):
+                errors.append(f"分類 '{type_name}' 的值必須為陣列 (list)，已略過。")
+                continue
 
-        if not all(0x20 <= ord(ch) <= 0x7E for ch in cmd_name):
-            invalid_name_chars = sorted({ch for ch in cmd_name if not (0x20 <= ord(ch) <= 0x7E)})
-            return False, f"Name 包含非 ASCII 可列印字元: {invalid_name_chars}", None
+            valid_items: list[dict[str, str]] = []
+            for idx, entry in enumerate(items, start=1):
+                if not isinstance(entry, dict):
+                    errors.append(f"分類 '{type_name}' 第 {idx} 筆必須為物件，已略過。")
+                    continue
 
-        if not cmd_hex_raw:
-            return False, "Command 不可為空白", None
+                cmd_name = str(entry.get("command_name", "")).strip()
+                cmd_hex_raw = str(entry.get("command_hex", "")).strip()
 
-        # Command 只能包含 HEX 字元與空白字元
-        if not re.fullmatch(r"[0-9A-Fa-f\s]+", cmd_hex_raw):
-            invalid_cmd_chars = sorted({ch for ch in cmd_hex_raw if not re.fullmatch(r"[0-9A-Fa-f\s]", ch)})
-            return (
-                False,
-                f"Command 只能包含 HEX 與空白字元，發現非法字元: {', '.join(repr(c) for c in invalid_cmd_chars)}",
-                None,
-            )
+                if not cmd_name:
+                    errors.append(f"分類 '{type_name}' 第 {idx} 筆缺少或空白 command_name，已略過。")
+                    continue
 
-        compact_hex = re.sub(r"\s+", "", cmd_hex_raw)
-        if not compact_hex:
-            return False, "Command 不可全為空白", None
+                if not all(0x20 <= ord(ch) <= 0x7E for ch in cmd_name):
+                    invalid_name_chars = sorted({ch for ch in cmd_name if not (0x20 <= ord(ch) <= 0x7E)})
+                    errors.append(
+                        f"分類 '{type_name}' 第 {idx} 筆 ('{cmd_name}') command_name 包含非 ASCII 可列印字元: "
+                        f"{invalid_name_chars}"
+                    )
+                    continue
 
-        if len(compact_hex) % 2 != 0:
-            return False, f"Command HEX 字元數 ({len(compact_hex)}) 為奇數，無法組成完整 Bytes", None
+                if not cmd_hex_raw:
+                    errors.append(f"分類 '{type_name}' 第 {idx} 筆 ('{cmd_name}') command_hex 不可為空白，已略過。")
+                    continue
 
-        formatted_hex = " ".join(compact_hex[i : i + 2].upper() for i in range(0, len(compact_hex), 2))
-        return True, "", (cmd_name, formatted_hex)
+                if not re.fullmatch(r"[0-9A-Fa-f\s]+", cmd_hex_raw):
+                    invalid_cmd_chars = sorted({ch for ch in cmd_hex_raw if not re.fullmatch(r"[0-9A-Fa-f\s]", ch)})
+                    errors.append(
+                        f"分類 '{type_name}' 第 {idx} 筆 ('{cmd_name}') 包含非法字元: "
+                        f"{', '.join(repr(c) for c in invalid_cmd_chars)}"
+                    )
+                    continue
+
+                compact_hex = re.sub(r"\s+", "", cmd_hex_raw)
+                if not compact_hex:
+                    errors.append(f"分類 '{type_name}' 第 {idx} 筆 ('{cmd_name}') command_hex 不可全為空白，已略過。")
+                    continue
+
+                if len(compact_hex) % 2 != 0:
+                    errors.append(
+                        f"分類 '{type_name}' 第 {idx} 筆 ('{cmd_name}') HEX 字元數 ({len(compact_hex)}) 為奇數，已略過。"
+                    )
+                    continue
+
+                formatted_hex = " ".join(compact_hex[i : i + 2].upper() for i in range(0, len(compact_hex), 2))
+                valid_items.append({"command_name": cmd_name, "command_hex": formatted_hex})
+
+            if valid_items:
+                valid_groups[type_name] = valid_items
+            else:
+                errors.append(f"分類 '{type_name}' 不包含任何有效命令，已略過不建立 UI 元件。")
+
+        return valid_groups, errors
 
     def load_cmd_file(self):
+        """載入分組命令 JSON 並依有效 command_type 數量動態重建 CheckBox + ComboBox 列"""
         with wx.FileDialog(
             self,
             "開啟命令清單檔案",
-            wildcard="Text Files (*.txt)|*.txt|All Files (*)|*",
+            wildcard="JSON Files (*.json)|*.json|All Files (*)|*",
             style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
         ) as file_dialog:
             if file_dialog.ShowModal() == wx.ID_CANCEL:
@@ -1237,79 +1483,65 @@ class USBHIDFrame(wx.Frame):
         cmd_filename = Path(file_path).name
 
         try:
-            self.cmd_list.clear()
-            self.cmd_combo.Clear()
-            self.cmd_combo.Append(f"-- 請選擇命令 -- <{cmd_filename}>")
+            with open(file_path, "r", encoding="utf-8") as f:
+                loaded_obj = json.load(f)
 
-            valid_count = 0
-            error_entries: list[tuple[int, str, str]] = []
+            valid_groups, errors = self._validate_grouped_json(loaded_obj)
+            total_cmds = sum(len(v) for v in valid_groups.values())
 
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line_no, raw_line in enumerate(f, 1):
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-
-                    is_valid, reason, parsed = self._parse_and_validate_cmd_line(line)
-                    if is_valid and parsed is not None:
-                        cmd_name, formatted_hex = parsed
-                        self.cmd_list.append((cmd_name, formatted_hex))
-                        self.cmd_combo.Append(f"#{valid_count + 1} {cmd_name}")
-                        valid_count += 1
-                    else:
-                        error_entries.append((line_no, reason, line))
-
-            self.cmd_combo.SetSelection(0)
-            self.log(
-                f"[命令載入] 完成解析「{cmd_filename}」：合法命令 {valid_count} 筆，錯誤行數 {len(error_entries)} 行。"
-            )
-
-            for line_no, reason, raw_preview in error_entries:
-                preview = raw_preview if len(raw_preview) <= 120 else raw_preview[:117] + "..."
-                self.log(f"[命令格式錯誤] 第 {line_no} 行：{reason}")
-
-            if valid_count > 0:
-                self.cmd_combo.Enable(True)
+            if valid_groups:
+                self.grouped_cmd_data = valid_groups
+                self._rebuild_dynamic_cmd_rows(valid_groups)
+                self.cmd_file_label.SetLabel(
+                    f"已載入：{cmd_filename}（共 {len(valid_groups)} 個有效分類、{total_cmds} 筆命令）"
+                )
             else:
-                self.cmd_combo.Enable(False)
+                self.grouped_cmd_data.clear()
+                self._render_empty_dynamic_placeholder()
+                self.active_single_cmd = None
+                self.cmd_file_label.SetLabel(f"載入失敗：{cmd_filename}")
 
-            self.update_ui_state(preserve_checkboxes=True)
+            self.log(
+                f"[命令載入] 完成解析「{cmd_filename}」：有效分類 {len(valid_groups)} 組、"
+                f"有效命令 {total_cmds} 筆，錯誤 {len(errors)} 項。"
+            )
+            for err in errors:
+                self.log(f"[命令格式錯誤] {err}")
 
-            if error_entries:
-                summary_lines = [f"第 {line_no} 行：{reason}" for line_no, reason, _ in error_entries[:10]]
-                if len(error_entries) > 10:
-                    summary_lines.append(f"... 其餘 {len(error_entries) - 10} 筆錯誤詳情請見輸出日誌。")
-                dialog_title = "命令載入完成 (含格式錯誤)" if valid_count > 0 else "命令載入失敗"
-                dialog_icon = wx.ICON_WARNING if valid_count > 0 else wx.ICON_ERROR
+            self.update_ui_state(preserve_checkboxes=False)
+
+            if errors:
+                summary_lines = errors[:10]
+                if len(errors) > 10:
+                    summary_lines.append(f"... 其餘 {len(errors) - 10} 項錯誤詳情請見輸出日誌。")
+                dialog_title = "命令載入完成 (含格式錯誤)" if valid_groups else "命令載入失敗"
+                dialog_icon = wx.ICON_WARNING if valid_groups else wx.ICON_ERROR
                 wx.MessageBox(
-                    f"共發現 {len(error_entries)} 行格式錯誤（已載入 {valid_count} 筆合法命令）：\n\n"
+                    f"共發現 {len(errors)} 項格式問題（已載入 {len(valid_groups)} 個有效分類、{total_cmds} 筆命令）：\n\n"
                     + "\n".join(summary_lines),
                     dialog_title,
                     wx.OK | dialog_icon,
                     self,
                 )
-            elif valid_count == 0:
+            elif total_cmds == 0:
                 wx.MessageBox(
-                    "檔案為空或僅包含空白行，未解析到任何符合 [Name],[Command] 格式的命令！",
+                    "JSON 中未包含任何有效的 command_name / command_hex 命令！",
                     "警告",
                     wx.OK | wx.ICON_WARNING,
                     self,
                 )
 
         except Exception as e:
-            self.cmd_combo.Enable(False)
+            self.grouped_cmd_data.clear()
+            self._render_empty_dynamic_placeholder()
+            self.active_single_cmd = None
+            self.cmd_file_label.SetLabel(f"載入失敗：{cmd_filename}")
+            self.update_ui_state(preserve_checkboxes=False)
             self.log(f"[錯誤] 載入命令清單檔案失敗: {str(e)}")
-            wx.MessageBox(f"讀取檔案失敗:\n{e}", "錯誤", wx.OK | wx.ICON_ERROR, self)
-
-    def on_cmd_selected(self, event):
-        index = self.cmd_combo.GetSelection()
-        cmd_index = index - 1
-        if 0 <= cmd_index < len(self.cmd_list):
-            _, hex_str = self.cmd_list[cmd_index]
-            self.hex_input.SetValue(hex_str)
+            wx.MessageBox(f"讀取或解析 JSON 失敗:\n{e}", "錯誤", wx.OK | wx.ICON_ERROR, self)
 
     def stop_run_all(self):
-        if not self.stop_requested:
+        if self.is_batch_running and not self.stop_requested:
             self.stop_requested = True
             self.stop_run_btn.Enable(False)
             self.log("[Run All] 收到使用者中斷請求，等待當前命令完成後將自動停止...")
@@ -1336,6 +1568,10 @@ class USBHIDFrame(wx.Frame):
         if self.chk_get_report.IsChecked() and self.chk_get_report.IsEnabled():
             actions.append(("Get Report", lambda: self.get_report(clear_airoha=False)))
         return actions
+
+    def _get_checked_groups_for_run_all(self) -> list[dict]:
+        """取得所有已勾選 CheckBox 且含有有效命令的 command_type 列"""
+        return [row for row in self.dynamic_cmd_rows if row["checkbox"].IsChecked() and len(row["commands"]) > 0]
 
     # ---------------------------------------------------------------------------
     # Airoha 背景清道夫 (只清理非屬合法的通知類 0x5D)
@@ -1416,18 +1652,20 @@ class USBHIDFrame(wx.Frame):
             return
 
         # 鎖定 UI 按鈕
-        self.run_one_btn.Enable(False)
-        self.run_all_btn.Enable(False)
-        self.set_feature_btn.Enable(False)
-        self.get_feature_btn.Enable(False)
-        self.set_report_btn.Enable(False)
-        self.get_report_btn.Enable(False)
+        self.is_batch_running = True
+        self.stop_requested = False
+        self.update_ui_state(preserve_checkboxes=True)
 
         try:
             self.log("==========================================")
             self._clear_airoha_extra_packets_if_needed()
 
-            self.log(f"[Run One] 開始執行單組命令 (包含 {len(actions)} 個勾選項，delay={delay_ms}ms)...")
+            target_desc = (
+                f"[{self.active_single_cmd[0]}] {self.active_single_cmd[1]}"
+                if self.active_single_cmd
+                else "自訂 HEX 輸入"
+            )
+            self.log(f"[Run One] 開始執行單組命令: {target_desc} (delay={delay_ms}ms)")
             self.log("==========================================")
 
             for i, (act_name, act_func) in enumerate(actions):
@@ -1443,11 +1681,15 @@ class USBHIDFrame(wx.Frame):
             self.log("==========================================")
 
         finally:
+            self.is_batch_running = False
+            self.stop_requested = False
             self.update_ui_state(preserve_checkboxes=True)
 
     def run_all(self):
-        if not self.dev or not self.cmd_list:
+        if not self.dev:
             return
+
+        checked_rows = self._get_checked_groups_for_run_all()
 
         actions = self._get_selected_batch_actions()
         if not actions:
@@ -1465,62 +1707,87 @@ class USBHIDFrame(wx.Frame):
             wx.MessageBox("請輸入有效的延遲時間 (0 或正整數毫秒)！", "輸入錯誤", wx.OK | wx.ICON_WARNING, self)
             return
 
+        total = sum(len(row["commands"]) for row in checked_rows)
         self.stop_requested = False
+        self.is_batch_running = True
+        self._reset_all_dynamic_combos_to_placeholder()
+        self.update_ui_state(preserve_checkboxes=True)
+
         self.log("==========================================")
         # 整個 Run All 開始前統一清除一次
         self._clear_airoha_extra_packets_if_needed()
 
-        self.log(f"[Run All] 開始執行批次測試，共 {len(self.cmd_list)} 項命令 (間隔 delay={delay_ms}ms)...")
+        self.log(
+            f"[Run All] 開始執行已勾選分類 ({len(checked_rows)} 組、共 {total} 項命令，間隔 delay={delay_ms}ms)..."
+        )
         self.log("==========================================")
 
-        self.run_one_btn.Enable(False)
-        self.run_all_btn.Enable(False)
-        self.stop_run_btn.Enable(True)
-        self.set_feature_btn.Enable(False)
-        self.get_feature_btn.Enable(False)
-        self.set_report_btn.Enable(False)
-        self.get_report_btn.Enable(False)
-
-        total = len(self.cmd_list)
         executed_count = 0
+        aborted = False
 
         try:
-            for idx, (name, hex_str) in enumerate(self.cmd_list, 1):
-                if not self.dev:
+            for row in checked_rows:
+                if self.stop_requested or not self.dev:
+                    aborted = True
                     break
 
-                self.log(f">>> [{idx}/{total}] 執行命令: {name} (delay={delay_ms}ms)")
+                # 每次切換到新的分類前，先將其他分類 ComboBox 歸零
+                for other_row in self.dynamic_cmd_rows:
+                    if other_row is not row and other_row["combo"].GetCount() > 0:
+                        other_row["combo"].SetSelection(0)
 
-                self.cmd_combo.SetSelection(idx)
-                self.hex_input.SetValue(hex_str)
-                wx.Yield()
+                cmd_type = row["type"]
+                combo: wx.ComboBox = row["combo"]
+                commands: list[dict[str, str]] = row["commands"]
 
-                for act_name, act_func in actions:
+                self.log(f"--- 分類 [{cmd_type}] 開始執行 (共 {len(commands)} 項) ---")
+
+                for idx, cmd_item in enumerate(commands):
                     if self.stop_requested or not self.dev:
+                        aborted = True
                         break
 
-                    act_func()
+                    name = cmd_item["command_name"]
+                    hex_str = cmd_item["command_hex"]
+                    executed_count += 1
+
+                    self.log(f">>> [{executed_count}/{total}] [{cmd_type}] 執行命令: {name} (delay={delay_ms}ms)")
+
+                    # index 0 為提示文字，實際命令從 index 1 開始
+                    combo.SetSelection(idx + 1)
+                    self.active_single_cmd = (cmd_type, name, hex_str)
+                    self.hex_input.SetValue(hex_str)
                     wx.Yield()
 
-                    if delay_sec > 0:
-                        self._safe_delay(delay_sec)
+                    for act_name, act_func in actions:
+                        if self.stop_requested or not self.dev:
+                            aborted = True
+                            break
 
-                executed_count += 1
+                        act_func()
+                        wx.Yield()
 
-                if self.stop_requested or not self.dev:
-                    self.log("==========================================")
-                    self.log(f"[Run All] 已依照請求完成第 {idx} 項命令後安全停止！")
+                        if delay_sec > 0:
+                            self._safe_delay(delay_sec)
+
+                    if aborted:
+                        self.log("==========================================")
+                        self.log(f"[Run All] 已依照請求完成第 {executed_count} 項命令後安全停止！")
+                        break
+
+                if aborted:
                     break
         finally:
+            self._reset_all_dynamic_combos_to_placeholder()
+            self.is_batch_running = False
             self.stop_requested = False
-            self.stop_run_btn.Enable(False)
             self.update_ui_state(preserve_checkboxes=True)
 
         self.log("==========================================")
-        if self.stop_requested:
+        if aborted:
             self.log(f"[Run All] 批次命令已手動中斷！(共完成 {executed_count}/{total} 項命令)")
         else:
-            self.log(f"[Run All] 批次命令測試完成！(共執行 {total} 項命令)")
+            self.log(f"[Run All] 批次命令測試完成！(共執行 {executed_count} 項命令)")
         self.log("==========================================")
 
     def refresh_devices(self):
@@ -1580,7 +1847,8 @@ class USBHIDFrame(wx.Frame):
         self.device_combo.SetSelection(0)
         masked_count = len(raw_list) - len(self.device_info_list)
         self.log(
-            f"[系統] 掃描完成：共 {len(self.device_info_list)} 個有效 HID 裝置 (已排序，已自動遮罩 {masked_count} 個 Unknown 裝置)。"
+            f"[系統] 掃描完成：共 {len(self.device_info_list)} 個有效 HID 裝置 "
+            f"(已排序，已自動遮罩 {masked_count} 個 Unknown 裝置)。"
         )
 
     def toggle_connect(self):
@@ -1706,7 +1974,10 @@ class USBHIDFrame(wx.Frame):
 
             bytes_written = self.dev.send_feature_report(payload)
             if bytes_written > 0:
-                title = f"[TX] Set Feature 傳送成功 (Report ID: 0x{report_id:02X}, 長度: {bytes_written}/{self.dev_caps_f_len} Bytes):"
+                title = (
+                    f"[TX] Set Feature 傳送成功 (Report ID: 0x{report_id:02X}, "
+                    f"長度: {bytes_written}/{self.dev_caps_f_len} Bytes):"
+                )
                 self.log_payload(title, payload, self.dev_caps_f_len, direction="->")
             else:
                 self.log("[錯誤] Set Feature 傳送失敗。")
@@ -1734,7 +2005,10 @@ class USBHIDFrame(wx.Frame):
 
             if response:
                 recv_bytes = bytes(response)
-                title = f"[RX] Get Feature 接收成功 (Report ID: 0x{report_id:02X}, 長度: {len(recv_bytes)}/{self.dev_caps_f_len} Bytes):"
+                title = (
+                    f"[RX] Get Feature 接收成功 (Report ID: 0x{report_id:02X}, "
+                    f"長度: {len(recv_bytes)}/{self.dev_caps_f_len} Bytes):"
+                )
                 self.log_payload(title, recv_bytes, self.dev_caps_f_len, direction="<-")
             else:
                 self.log(f"[警告] 未收到來自裝置的 Get Feature 回應 (Report ID: 0x{report_id:02X})。")
@@ -1759,7 +2033,10 @@ class USBHIDFrame(wx.Frame):
 
             bytes_written = self.dev.write(payload)
             if bytes_written > 0:
-                title = f"[TX] Set Report 傳送成功 (Report ID: 0x{report_id:02X}, 長度: {bytes_written}/{self.dev_caps_o_len} Bytes):"
+                title = (
+                    f"[TX] Set Report 傳送成功 (Report ID: 0x{report_id:02X}, "
+                    f"長度: {bytes_written}/{self.dev_caps_o_len} Bytes):"
+                )
                 self.log_payload(title, payload, self.dev_caps_o_len, direction="->")
             else:
                 self.log("[錯誤] Set Report 傳送失敗。")
@@ -1830,13 +2107,22 @@ class USBHIDFrame(wx.Frame):
                     if valid_sub_packets:
                         for idx, sub_pkt in enumerate(valid_sub_packets, 1):
                             sub_type = sub_pkt[4] if len(sub_pkt) > 4 else 0x00
-                            title = f"[RX] Get Report 回應 RACE 封包(已剖析) #{idx} (RACE Type: 0x{sub_type:02X}, 長度: {len(sub_pkt)} Bytes):"
+                            title = (
+                                f"[RX] Get Report 回應 RACE 封包(已剖析) #{idx} "
+                                f"(RACE Type: 0x{sub_type:02X}, 長度: {len(sub_pkt)} Bytes):"
+                            )
                             self.log_payload(title, sub_pkt, len(sub_pkt), direction="<-")
                     else:
-                        title = f"[RX] Get Report 接收成功 (Request ID: 0x{report_id:02X}, Response ID: 0x{ret_report_id:02X}, 長度: {len(recv_bytes)}/{self.dev_caps_i_len} Bytes):"
+                        title = (
+                            f"[RX] Get Report 接收成功 (Request ID: 0x{report_id:02X}, "
+                            f"Response ID: 0x{ret_report_id:02X}, 長度: {len(recv_bytes)}/{self.dev_caps_i_len} Bytes):"
+                        )
                         self.log_payload(title, recv_bytes, self.dev_caps_i_len, direction="<-")
                 else:
-                    title = f"[RX] Get Report 接收成功 (Request ID: 0x{report_id:02X}, Response ID: 0x{ret_report_id:02X}, 長度: {len(recv_bytes)}/{self.dev_caps_i_len} Bytes):"
+                    title = (
+                        f"[RX] Get Report 接收成功 (Request ID: 0x{report_id:02X}, "
+                        f"Response ID: 0x{ret_report_id:02X}, 長度: {len(recv_bytes)}/{self.dev_caps_i_len} Bytes):"
+                    )
                     self.log_payload(title, recv_bytes, self.dev_caps_i_len, direction="<-")
 
             else:
@@ -1868,7 +2154,7 @@ class USBHIDFrame(wx.Frame):
 # 主程式進入點
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    myappid = "neilxia.usbhidtool.wx.1.2.6"
+    myappid = "neilxia.usbhidtool.wx.1.3.3"
     app_version = extract_version_from_appid(myappid)
 
     try:
