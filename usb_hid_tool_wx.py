@@ -393,7 +393,7 @@ class USBHIDFrame(wx.Frame):
         # 記錄使用者最後挑選的單筆命令 (cmd_type, cmd_name, cmd_hex) 供 Run One 使用
         self.active_single_cmd: tuple[str, str, str] | None = None
         self.stop_requested = False  # 控制 Run All 中止標記
-        self.is_batch_running = False  # 控制單筆/批次執行期間的 UI 鎖定狀態
+        self.is_batch_running = False  # 控制 Run One/Run All 執行期間的 UI 鎖定狀態
         self._ui_initialized = False  # 避免建構期間各區塊尚未齊全時提前觸發視窗重算
 
         # 動態 Report 長度紀錄 (由 HIDP_CAPS 決定)
@@ -677,21 +677,37 @@ class USBHIDFrame(wx.Frame):
         self.dynamic_cmd_panel.DestroyChildren()
         self.dynamic_cmd_sizer.Clear()
 
+        # 先建立各列元件並計算所有分類 CheckBox 標籤的最大像素寬度（含勾選框方塊與間距）
+        row_entries: list[tuple[str, list[dict[str, str]], wx.CheckBox, wx.ComboBox]] = []
+        max_chk_width = 0
+        chk_box_padding = 28
+
         for cmd_type, cmd_items in grouped_data.items():
             if not cmd_items:
                 continue
 
-            row_sizer = wx.BoxSizer(wx.HORIZONTAL)
-
             chk_label = self._format_dynamic_checkbox_label(cmd_type, len(cmd_items), True)
-            chk = wx.CheckBox(self.dynamic_cmd_panel, label=chk_label, size=wx.Size(215, -1))
+            chk = wx.CheckBox(self.dynamic_cmd_panel, label=chk_label)
             chk.SetValue(True)
+
+            measured_w = chk.GetTextExtent(chk_label).width + chk_box_padding
+            if measured_w > max_chk_width:
+                max_chk_width = measured_w
 
             combo = wx.ComboBox(self.dynamic_cmd_panel, style=wx.CB_READONLY)
             combo.Append(f"尚未選取 {cmd_type} 任一命令")
             for idx, item in enumerate(cmd_items, 1):
                 combo.Append(f"#{idx} {item['command_name']}")
             combo.SetSelection(0)
+
+            row_entries.append((cmd_type, cmd_items, chk, combo))
+
+        # 套用最長 command_type 推算出的統一 CheckBox 寬度，並讓 ComboBox 填滿右側剩餘寬度
+        for cmd_type, cmd_items, chk, combo in row_entries:
+            if max_chk_width > 0:
+                chk.SetMinSize(wx.Size(max_chk_width, -1))
+
+            row_sizer = wx.BoxSizer(wx.HORIZONTAL)
 
             row_info = {
                 "type": cmd_type,
@@ -768,7 +784,7 @@ class USBHIDFrame(wx.Frame):
 
         convert_sizer = wx.BoxSizer(wx.HORIZONTAL)
         self.chk_auto_convert = wx.CheckBox(parent, label="啟用 Get Report 封包自動轉換 Report ID:")
-        self.chk_auto_convert.SetValue(True)
+        self.chk_auto_convert.SetValue(False)
         self.chk_auto_convert.Bind(wx.EVT_CHECKBOX, self.on_convert_toggled)
 
         convert_label = wx.StaticText(parent, label="0x")
@@ -777,7 +793,7 @@ class USBHIDFrame(wx.Frame):
         self.bind_hex_only(self.get_report_id_input, allow_space=False)
 
         self.chk_clear_airoha = wx.CheckBox(parent, label="清除 Airoha 系統類通知封包(Airoha IC 建議勾選)")
-        self.chk_clear_airoha.SetValue(True)
+        self.chk_clear_airoha.SetValue(False)
 
         convert_sizer.Add(self.chk_auto_convert, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
         convert_sizer.Add(convert_label, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
@@ -1340,7 +1356,6 @@ class USBHIDFrame(wx.Frame):
                 chk.Enable(False)
 
             # 未連線時 convert_layout 停用
-            self.chk_auto_convert.SetValue(False)
             self.chk_auto_convert.Enable(False)
             self.get_report_id_input.Enable(False)
             self.chk_clear_airoha.Enable(False)
@@ -1372,11 +1387,12 @@ class USBHIDFrame(wx.Frame):
             self.chk_get_report.SetValue(has_i)
 
         can_convert = has_o and has_i
-        self.chk_auto_convert.Enable(can_convert and not self.is_batch_running)
         if not preserve_checkboxes:
             self.chk_auto_convert.SetValue(can_convert)
 
-        self.get_report_id_input.Enable(can_convert and self.chk_auto_convert.IsChecked() and not self.is_batch_running)
+        can_edit_convert = can_convert and not self.is_batch_running
+        self.chk_auto_convert.Enable(can_edit_convert)
+        self.get_report_id_input.Enable(can_edit_convert and self.chk_auto_convert.IsChecked())
 
         # 連線狀態下啟用 Airoha 清除 CheckBox
         self.chk_clear_airoha.Enable(not self.is_batch_running)
@@ -2058,7 +2074,7 @@ class USBHIDFrame(wx.Frame):
 
             target_report_id = None
 
-            if self.chk_auto_convert.IsChecked() and self.chk_auto_convert.IsEnabled():
+            if self.chk_auto_convert.IsChecked():
                 id_hex_str = self.get_report_id_input.GetValue().strip()
                 if not id_hex_str:
                     wx.MessageBox(
@@ -2154,7 +2170,7 @@ class USBHIDFrame(wx.Frame):
 # 主程式進入點
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    myappid = "neilxia.usbhidtool.wx.1.3.3"
+    myappid = "neilxia.usbhidtool.wx.1.3.5"
     app_version = extract_version_from_appid(myappid)
 
     try:
