@@ -595,42 +595,44 @@ class USBHIDFrame(wx.Frame):
         return v_sizer
 
     def _auto_fit_window(self, prev_panel_height: int = 0):
-        """依動態 command_type 面板的高度變化量調整整個視窗高度，保留底部 Log 區塊空間"""
+        """依目前動態 command_type 面板高度重算視窗高度，避免多次載入造成高度累加"""
         if not getattr(self, "_ui_initialized", False):
             return
 
-        # 先讓動態面板本身完成內部 Sizer 計算
+        # 1. 先讓動態面板與內部 Sizer 完成排版計算
+        self.dynamic_cmd_sizer.Layout()
         self.dynamic_cmd_panel.Layout()
 
-        # 未載入動態列時維持基礎視窗大小
+        # 2. 未載入動態列時，動態面板高度為 0，視窗回到基礎高度
         if not self.dynamic_cmd_rows:
             self.dynamic_cmd_panel.SetMinSize(wx.Size(-1, 0))
             self.dynamic_cmd_panel.SetSize(wx.Size(-1, 0))
-            self.SetSize(self.BASE_WINDOW_SIZE)
-            if hasattr(self, "main_panel") and self.main_panel:
-                self.main_panel.Layout()
-                self.main_panel.Refresh()
-            self.Layout()
-            return
+            target_w = max(self.GetSize().GetWidth(), self.BASE_WINDOW_SIZE.GetWidth())
+            target_h = self.BASE_WINDOW_SIZE.GetHeight()
+        else:
+            # 3. 依目前動態面板實際所需高度重算目標視窗高度
+            new_panel_height = max(0, self.dynamic_cmd_sizer.GetMinSize().GetHeight())
+            self.dynamic_cmd_panel.SetMinSize(wx.Size(-1, new_panel_height))
+            self.dynamic_cmd_panel.SetSize(wx.Size(-1, new_panel_height))
 
-        # 計算新增動態列後的實際面板高度，並以「高度增量」撐大視窗，避免壓縮下方 Log 區塊
-        new_panel_height = self.dynamic_cmd_sizer.GetMinSize().GetHeight()
-        self.dynamic_cmd_panel.SetMinSize(wx.Size(-1, new_panel_height))
+            target_w = max(self.GetSize().GetWidth(), self.BASE_WINDOW_SIZE.GetWidth())
+            target_h = max(self.BASE_WINDOW_SIZE.GetHeight(), self.BASE_WINDOW_SIZE.GetHeight() + new_panel_height)
 
-        delta_h = max(0, new_panel_height - max(0, prev_panel_height))
-        cur_w, cur_h = self.GetSize().GetWidth(), self.GetSize().GetHeight()
-        target_w = max(cur_w, self.BASE_WINDOW_SIZE.GetWidth())
-        target_h = max(self.BASE_WINDOW_SIZE.GetHeight(), cur_h + delta_h)
-
-        # 限制最大高度不超過目前螢幕工作區，避免視窗超出螢幕底部
+        # 4. 檢查目標視窗高度是否超過目前螢幕工作區高度
         display_idx = wx.Display.GetFromWindow(self)
         if display_idx == wx.NOT_FOUND:
             display_idx = 0
-        client_area = wx.Display(display_idx).GetClientArea()
-        max_h = max(self.BASE_WINDOW_SIZE.GetHeight(), client_area.GetHeight() - 10)
-        target_h = min(target_h, max_h)
+        screen_h = wx.Display(display_idx).GetClientArea().GetHeight()
+        if target_h > screen_h:
+            wx.MessageBox(
+                f"命令清單所設定之命令分類過多，程式視窗高度 ({target_h} px) 已超過螢幕高度 ({screen_h} px)，"
+                "請重新調整命令分類的數量。",
+                "程式視窗高度超過螢幕上限",
+                wx.OK | wx.ICON_WARNING,
+                self,
+            )
 
-        # 凍結重繪並調整視窗大小，再強制整頁重新 Layout，避免子元件座標殘留導致裁切
+        # 5. 套用目標尺寸並強制刷新版面
         self.Freeze()
         try:
             self.SetSize(wx.Size(target_w, target_h))
@@ -738,7 +740,7 @@ class USBHIDFrame(wx.Frame):
     def _on_dynamic_checkbox_toggled(self, event: wx.CommandEvent, row_info: dict):
         """勾選 command_type CheckBox 時更新說明文字並同步 Run All 可用狀態"""
         self._sync_dynamic_checkbox_label(row_info)
-        self.update_ui_state(preserve_checkboxes=True)
+        self.update_ui_state(preserve_batch_actions=True)
         event.Skip()
 
     def _on_dynamic_combo_selected(self, event: wx.CommandEvent, row_info: dict):
@@ -1000,8 +1002,7 @@ class USBHIDFrame(wx.Frame):
 
     def on_convert_toggled(self, event):
         """根據「自動Report ID轉換」勾選狀態連動決定輸入框是否可用"""
-        is_chk = self.chk_auto_convert.IsChecked() and self.chk_auto_convert.IsEnabled()
-        self.get_report_id_input.Enable(is_chk)
+        self.get_report_id_input.Enable(self.chk_auto_convert.IsChecked() and not self.is_batch_running)
 
     def on_highlight_toggled(self, event):
         """封包資料結構參數 (偏移/大小/Big-Endian) 維持獨立可調，不與高亮開關強制連動"""
@@ -1317,6 +1318,13 @@ class USBHIDFrame(wx.Frame):
         except Exception as e:
             wx.MessageBox(f"儲存檔案失敗:\n{e}", "錯誤", wx.OK | wx.ICON_ERROR, self)
 
+    def _refresh_run_all_btn_state(self):
+        """僅依目前連線狀態、CAPS 長度與已勾選分類同步 Run All 按鈕可用狀態"""
+        is_connected = self.dev is not None
+        any_valid_caps = self.dev_caps_f_len > 0 or self.dev_caps_o_len > 0 or self.dev_caps_i_len > 0
+        has_checked_group = self._has_any_checked_cmd_type()
+        self.run_all_btn.Enable(is_connected and any_valid_caps and has_checked_group and not self.is_batch_running)
+
     def _has_any_checked_cmd_type(self) -> bool:
         """檢查是否有至少一個 command_type CheckBox 被勾選且含有有效命令"""
         return any(row["checkbox"].IsChecked() and len(row["commands"]) > 0 for row in self.dynamic_cmd_rows)
@@ -1328,7 +1336,7 @@ class USBHIDFrame(wx.Frame):
             row["checkbox"].Enable(enabled and has_cmds)
             row["combo"].Enable(enabled and has_cmds)
 
-    def update_ui_state(self, preserve_checkboxes=False):
+    def update_ui_state(self, preserve_batch_actions=False):
         """根據連線狀態、裝置 CAPS 長度與分組 CMD 列表，動態控制按鈕與 CheckBox 開關與勾選狀態"""
         is_connected = self.dev is not None
         has_checked_group = self._has_any_checked_cmd_type()
@@ -1379,15 +1387,15 @@ class USBHIDFrame(wx.Frame):
         self.get_report_btn.Enable(has_i and not self.is_batch_running)
         self.chk_get_report.Enable(has_i and not self.is_batch_running)
 
-        # 只有在 preserve_checkboxes=False 時才重新設定勾選狀態
-        if not preserve_checkboxes:
+        # 只有在 preserve_batch_actions=False 時才重新設定勾選狀態
+        if not preserve_batch_actions:
             self.chk_set_feature.SetValue(has_f)
             self.chk_get_feature.SetValue(has_f)
             self.chk_set_report.SetValue(has_o)
             self.chk_get_report.SetValue(has_i)
 
         can_convert = has_o and has_i
-        if not preserve_checkboxes:
+        if not preserve_batch_actions:
             self.chk_auto_convert.SetValue(can_convert)
 
         can_edit_convert = can_convert and not self.is_batch_running
@@ -1524,7 +1532,7 @@ class USBHIDFrame(wx.Frame):
             for err in errors:
                 self.log(f"[命令格式錯誤] {err}")
 
-            self.update_ui_state(preserve_checkboxes=False)
+            self._refresh_run_all_btn_state()
 
             if errors:
                 summary_lines = errors[:10]
@@ -1552,7 +1560,7 @@ class USBHIDFrame(wx.Frame):
             self._render_empty_dynamic_placeholder()
             self.active_single_cmd = None
             self.cmd_file_label.SetLabel(f"載入失敗：{cmd_filename}")
-            self.update_ui_state(preserve_checkboxes=False)
+            self._refresh_run_all_btn_state()
             self.log(f"[錯誤] 載入命令清單檔案失敗: {str(e)}")
             wx.MessageBox(f"讀取或解析 JSON 失敗:\n{e}", "錯誤", wx.OK | wx.ICON_ERROR, self)
 
@@ -1670,7 +1678,7 @@ class USBHIDFrame(wx.Frame):
         # 鎖定 UI 按鈕
         self.is_batch_running = True
         self.stop_requested = False
-        self.update_ui_state(preserve_checkboxes=True)
+        self.update_ui_state(preserve_batch_actions=True)
 
         try:
             self.log("==========================================")
@@ -1699,7 +1707,7 @@ class USBHIDFrame(wx.Frame):
         finally:
             self.is_batch_running = False
             self.stop_requested = False
-            self.update_ui_state(preserve_checkboxes=True)
+            self.update_ui_state(preserve_batch_actions=True)
 
     def run_all(self):
         if not self.dev:
@@ -1727,7 +1735,7 @@ class USBHIDFrame(wx.Frame):
         self.stop_requested = False
         self.is_batch_running = True
         self._reset_all_dynamic_combos_to_placeholder()
-        self.update_ui_state(preserve_checkboxes=True)
+        self.update_ui_state(preserve_batch_actions=True)
 
         self.log("==========================================")
         # 整個 Run All 開始前統一清除一次
@@ -1797,7 +1805,7 @@ class USBHIDFrame(wx.Frame):
             self._reset_all_dynamic_combos_to_placeholder()
             self.is_batch_running = False
             self.stop_requested = False
-            self.update_ui_state(preserve_checkboxes=True)
+            self.update_ui_state(preserve_batch_actions=True)
 
         self.log("==========================================")
         if aborted:
@@ -2170,7 +2178,7 @@ class USBHIDFrame(wx.Frame):
 # 主程式進入點
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    myappid = "neilxia.usbhidtool.wx.1.3.5"
+    myappid = "neilxia.usbhidtool.wx.1.3.6"
     app_version = extract_version_from_appid(myappid)
 
     try:
