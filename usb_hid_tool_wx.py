@@ -208,7 +208,7 @@ def parse_airoha_stuck_packets(raw_bytes: bytes, extract_valid_response_only: bo
                 # 擷取完整的 RCMD 區塊
                 rcmd_block = raw_bytes[rcmd_start : rcmd_start + rcmd_total_size]
 
-                # 重新封裝成符合 Table 4-1 的標準 USB HID 封包格式以供高亮顯示
+                # 重新封裝成符合 Table 4-1 的標準 USB HID 封包格式以供突顯顯示
                 # USB Byte 1 (Length) 填入該 RCMD 區塊大小
                 full_sub_pkt = bytes([report_id, len(rcmd_block), target_dev]) + rcmd_block
 
@@ -372,14 +372,14 @@ class USBHIDFrame(wx.Frame):
         wx.WXK_END,
     }
 
-    BASE_WINDOW_SIZE = wx.Size(760, 660)
+    BASE_WINDOW_SIZE = wx.Size(780, 660)
 
     def __init__(self, app_version: str = ""):
         base_title = "USB HID Tool"
         window_title = f"{base_title} {app_version}".strip() if app_version else base_title
-        # 設定基礎視窗尺寸與最小尺寸，動態 command_type 列變動時再依高度增量調整
+        # 設定基礎視窗尺寸與最小尺寸，動態 command_type 列變動時再重算目標高度
         super().__init__(None, title=window_title, size=self.BASE_WINDOW_SIZE)
-        self.SetMinSize(wx.Size(760, 560))
+        self.SetMinSize(wx.Size(780, 620))
 
         self.dev: hid.device | None = None
         self.connected_path = None
@@ -462,16 +462,18 @@ class USBHIDFrame(wx.Frame):
         ctrl.Bind(wx.EVT_TEXT, on_text)
 
     def initUI(self):
-        """建立主視窗面板與區塊化佈局"""
+        """建立主視窗面板與四個 wx.StaticBoxSizer 區塊化佈局"""
         self.main_panel = wx.Panel(self)
         main_sizer = wx.BoxSizer(wx.VERTICAL)
 
-        # 所有區塊統一由 main_sizer 控管左右邊距 (4px)，區塊內部元件僅設上下邊距 (2px) 以確保左緣完全切齊
-        main_sizer.Add(self._build_device_section(self.main_panel), 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 4)
-        main_sizer.Add(self._build_cmd_section(self.main_panel), 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 4)
-        main_sizer.Add(self._build_data_section(self.main_panel), 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 4)
-        main_sizer.Add(self._build_action_section(self.main_panel), 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 4)
-        main_sizer.Add(self._build_log_section(self.main_panel), 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
+        # 1. 裝置偵測與連接控制
+        main_sizer.Add(self._build_device_section(self.main_panel), 0, wx.EXPAND | wx.ALL, 3)
+        # 2. 命令清單載入與裝置通訊
+        main_sizer.Add(self._build_cmd_section(self.main_panel), 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 3)
+        # 3. 封包突顯與轉換
+        main_sizer.Add(self._build_highlight_section(self.main_panel), 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 3)
+        # 4. 日誌輸出與保存
+        main_sizer.Add(self._build_log_section(self.main_panel), 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 3)
 
         self.main_panel.SetSizer(main_sizer)
 
@@ -493,106 +495,297 @@ class USBHIDFrame(wx.Frame):
         self.Layout()
 
     # ---------------------------------------------------------------------------
-    # UI 區塊建構子與事件綁定
+    # UI 區塊建構子與事件綁定 (wx.StaticBoxSizer)
     # ---------------------------------------------------------------------------
     def _build_device_section(self, parent):
-        """1. 裝置選擇、連線控制與中斷傳輸監聽區塊"""
-        v_sizer = wx.BoxSizer(wx.VERTICAL)
+        """1. 裝置偵測與連接控制"""
+        box = wx.StaticBox(parent, label="<1> 裝置偵測與連接控制")
+        box_sizer = wx.StaticBoxSizer(box, wx.VERTICAL)
 
         top_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        self.refresh_btn = wx.Button(parent, label="Refresh")
+        self.refresh_btn = wx.Button(box, label="Refresh")
         self.refresh_btn.Bind(wx.EVT_BUTTON, self.on_btn_refresh)
 
-        self.device_combo = wx.ComboBox(parent, style=wx.CB_READONLY)
+        self.device_combo = wx.ComboBox(box, style=wx.CB_READONLY)
 
-        self.connect_btn = wx.Button(parent, label="Connect")
+        self.connect_btn = wx.Button(box, label="Connect")
         self.connect_btn.Bind(wx.EVT_BUTTON, self.on_btn_connect)
 
-        top_sizer.Add(self.refresh_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        top_sizer.Add(self.device_combo, 1, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        top_sizer.Add(self.connect_btn, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        top_sizer.Add(self.refresh_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        top_sizer.Add(self.device_combo, 1, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        top_sizer.Add(self.connect_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
 
-        # Refresh 下一排：中斷傳輸獨立功能說明與監聽按鈕
-        interrupt_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        self.interrupt_hint = wx.StaticText(
-            parent,
-            label="提醒：若 USB HID 裝置不支援控制 (Control) 傳輸，請改用中斷 (Interrupt) 傳輸來抓取資料",
-        )
-        self.interrupt_btn = wx.Button(parent, label="開始監聽 USB HID 中斷傳輸")
-        self.interrupt_btn.Bind(wx.EVT_BUTTON, self.on_btn_toggle_interrupt)
-        self.interrupt_btn.Enable(False)
-
-        interrupt_sizer.Add(self.interrupt_hint, 1, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        interrupt_sizer.Add(self.interrupt_btn, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-
-        v_sizer.Add(top_sizer, 0, wx.EXPAND)
-        v_sizer.Add(interrupt_sizer, 0, wx.EXPAND)
-        return v_sizer
+        box_sizer.Add(top_sizer, 0, wx.EXPAND)
+        return box_sizer
 
     def _build_cmd_section(self, parent):
-        """2. 命令清單載入、動態 command_type 列、批次勾選與 Run One/All/Stop 區塊"""
-        v_sizer = wx.BoxSizer(wx.VERTICAL)
+        """2. 命令清單載入與裝置通訊"""
+        box = wx.StaticBox(parent, label="<2> 命令清單載入與裝置通訊")
+        v_sizer = wx.StaticBoxSizer(box, wx.VERTICAL)
 
-        # 第一排：檔案載入按鈕與目前載入檔案狀態顯示
+        # 第一列：命令清單檔案載入按鈕與目前載入檔案狀態顯示
         top_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        self.load_cmd_btn = wx.Button(parent, label="Load CMD List")
+        self.load_cmd_btn = wx.Button(box, label="Load CMD List")
         self.load_cmd_btn.Bind(wx.EVT_BUTTON, self.on_btn_load_cmd)
 
-        self.cmd_file_label = wx.StaticText(parent, label="-- 請先載入命令清單 (JSON) --")
-        top_sizer.Add(self.load_cmd_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        top_sizer.Add(self.cmd_file_label, 1, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        self.cmd_file_label = wx.StaticText(box, label="-- 請先載入命令清單 (JSON) --")
+        top_sizer.Add(self.load_cmd_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        top_sizer.Add(self.cmd_file_label, 1, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
 
         # 動態區：未載入清單時維持空高度（0 列），載入後依有效 command_type 數量自動產生每排 (wx.CheckBox + wx.ComboBox)
-        self.dynamic_cmd_panel = wx.Panel(parent)
+        self.dynamic_cmd_panel = wx.Panel(box)
         self.dynamic_cmd_sizer = wx.BoxSizer(wx.VERTICAL)
         self.dynamic_cmd_panel.SetSizer(self.dynamic_cmd_sizer)
 
         # 批次執行項目勾選框 (CheckBoxes) 與間隔時間
         r2_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        lbl_batch = wx.StaticText(parent, label="批次執行項目：")
+        lbl_batch = wx.StaticText(box, label="批次執行項目：")
 
-        self.chk_set_feature = wx.CheckBox(parent, label="Set Feature")
-        self.chk_get_feature = wx.CheckBox(parent, label="Get Feature")
-        self.chk_set_report = wx.CheckBox(parent, label="Set Report")
-        self.chk_get_report = wx.CheckBox(parent, label="Get Report")
+        self.chk_set_feature = wx.CheckBox(box, label="Set Feature")
+        self.chk_get_feature = wx.CheckBox(box, label="Get Feature")
+        self.chk_set_report = wx.CheckBox(box, label="Set Report")
+        self.chk_get_report = wx.CheckBox(box, label="Get Report")
 
-        action_delay_label = wx.StaticText(parent, label="執行項目間隔時間 (ms)：")
-        self.action_delay_input = wx.TextCtrl(parent, value="100", size=wx.Size(50, -1))
+        action_delay_label = wx.StaticText(box, label="項目間隔時間 (ms)：")
+        self.action_delay_input = wx.TextCtrl(box, value="100", size=wx.Size(50, 20))
         self.action_delay_input.SetMaxLength(5)
         self.bind_digits_only(self.action_delay_input)
 
-        r2_sizer.Add(lbl_batch, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        r2_sizer.Add(self.chk_set_feature, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        r2_sizer.Add(self.chk_get_feature, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        r2_sizer.Add(self.chk_set_report, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        r2_sizer.Add(self.chk_get_report, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        r2_sizer.Add(action_delay_label, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        r2_sizer.Add(self.action_delay_input, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        for w in [
+            lbl_batch,
+            self.chk_set_feature,
+            self.chk_get_feature,
+            self.chk_set_report,
+            self.chk_get_report,
+            action_delay_label,
+            self.action_delay_input,
+        ]:
+            r2_sizer.Add(w, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
 
-        # 「批次執行項目」下方獨立一排：Run One / Run All / Stop 按鈕（向左對齊）
+        # Run One / Run All / Stop 按鈕列
         run_btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
 
-        self.run_one_btn = wx.Button(parent, label="Run One", size=wx.Size(75, -1))
+        self.run_one_btn = wx.Button(box, label="Run One", size=wx.Size(75, -1))
         self.run_one_btn.Bind(wx.EVT_BUTTON, self.on_btn_run_one)
         self.run_one_btn.Enable(False)
 
-        self.run_all_btn = wx.Button(parent, label="Run All", size=wx.Size(75, -1))
+        self.run_all_btn = wx.Button(box, label="Run All", size=wx.Size(75, -1))
         self.run_all_btn.Bind(wx.EVT_BUTTON, self.on_btn_run_all)
         self.run_all_btn.Enable(False)
 
-        self.stop_run_btn = wx.Button(parent, label="Stop", size=wx.Size(75, -1))
+        self.stop_run_btn = wx.Button(box, label="Stop", size=wx.Size(75, -1))
         self.stop_run_btn.Bind(wx.EVT_BUTTON, self.on_btn_stop_run)
         self.stop_run_btn.Enable(False)
 
-        run_btn_sizer.Add(self.run_one_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        run_btn_sizer.Add(self.run_all_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        run_btn_sizer.Add(self.stop_run_btn, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        run_btn_sizer.Add(self.run_one_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        run_btn_sizer.Add(self.run_all_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        run_btn_sizer.Add(self.stop_run_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+
+        # HEX 資料輸入與 Report ID 自動轉置 / Airoha 清除設定
+        self.input_label = wx.StaticText(box, label="HEX 資料輸入 (未滿長度自動補 0x00，超過則阻擋)")
+
+        self.hex_input = wx.TextCtrl(box, style=wx.TE_MULTILINE | wx.TE_BESTWRAP, size=wx.Size(-1, 36))
+        self.hex_input.SetHint("例如: 00 01 02 03 或 06 06 00 05 5A 02 00 23 2F")
+        self.bind_hex_only(self.hex_input, allow_space=True)
+
+        convert_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.chk_auto_convert = wx.CheckBox(box, label="啟用 Get Report 自動轉換 Report ID:")
+        self.chk_auto_convert.SetValue(False)
+        self.chk_auto_convert.Bind(wx.EVT_CHECKBOX, self.on_convert_toggled)
+
+        convert_label = wx.StaticText(box, label="0x")
+        self.get_report_id_input = wx.TextCtrl(box, value="07", size=wx.Size(25, 20))
+        self.get_report_id_input.SetMaxLength(2)
+        self.bind_hex_only(self.get_report_id_input, allow_space=False)
+
+        self.chk_clear_airoha = wx.CheckBox(box, label="清除 Airoha 系統類通知封包 (Airoha IC 建議勾選)")
+        self.chk_clear_airoha.SetValue(False)
+
+        convert_sizer.Add(
+            self.chk_auto_convert, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2
+        )
+        convert_sizer.Add(convert_label, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        convert_sizer.Add(
+            self.get_report_id_input, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2
+        )
+        convert_sizer.AddSpacer(8)
+        convert_sizer.Add(
+            self.chk_clear_airoha, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2
+        )
+
+        # Set/Get Feature 及 Set/Get Report 獨立操作按鈕區塊
+        action_sizer = wx.BoxSizer(wx.HORIZONTAL)
+
+        self.set_feature_btn = wx.Button(box, label="Set Feature")
+        self.set_feature_btn.Bind(wx.EVT_BUTTON, self.on_btn_set_feature)
+
+        self.get_feature_btn = wx.Button(box, label="Get Feature")
+        self.get_feature_btn.Bind(wx.EVT_BUTTON, self.on_btn_get_feature)
+
+        self.set_report_btn = wx.Button(box, label="Set Report")
+        self.set_report_btn.Bind(wx.EVT_BUTTON, self.on_btn_set_report)
+
+        self.get_report_btn = wx.Button(box, label="Get Report")
+        self.get_report_btn.Bind(wx.EVT_BUTTON, self.on_btn_get_report)
+
+        btn_list = [self.set_feature_btn, self.get_feature_btn, self.set_report_btn, self.get_report_btn]
+        for idx, btn in enumerate(btn_list):
+            flag = wx.TOP | wx.BOTTOM | (wx.RIGHT if idx < len(btn_list) - 1 else 0)
+            action_sizer.Add(btn, 1, flag | wx.LEFT, 2 if idx == 0 else 0)
+
+        # 中斷傳輸獨立功能說明與監聽按鈕
+        interrupt_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.interrupt_hint = wx.StaticText(
+            box,
+            label="提醒：若 USB HID 裝置不支援控制 (Control) 傳輸，請改用中斷 (Interrupt) 傳輸來抓取資料",
+        )
+        self.interrupt_btn = wx.Button(box, label="開始監聽 USB HID 中斷傳輸")
+        self.interrupt_btn.Bind(wx.EVT_BUTTON, self.on_btn_toggle_interrupt)
+        self.interrupt_btn.Enable(False)
+
+        interrupt_sizer.Add(
+            self.interrupt_hint, 1, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2
+        )
+        interrupt_sizer.Add(
+            self.interrupt_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2
+        )
 
         v_sizer.Add(top_sizer, 0, wx.EXPAND)
         v_sizer.Add(self.dynamic_cmd_panel, 0, wx.EXPAND)
         v_sizer.Add(r2_sizer, 0, wx.EXPAND)
         v_sizer.Add(run_btn_sizer, 0, wx.EXPAND)
+        v_sizer.Add(self.input_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 3)
+        v_sizer.Add(self.hex_input, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM, 2)
+        v_sizer.Add(convert_sizer, 0, wx.EXPAND)
+        v_sizer.Add(action_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM, 2)
+        v_sizer.Add(interrupt_sizer, 0, wx.EXPAND)
         return v_sizer
+
+    def _build_highlight_section(self, parent):
+        """3. 封包突顯與轉換"""
+        box = wx.StaticBox(parent, label="<3> 封包突顯與轉換")
+        sizer = wx.StaticBoxSizer(box, wx.VERTICAL)
+
+        # 第一排：三個 CheckBox 開關
+        r1_sizer = wx.BoxSizer(wx.HORIZONTAL)
+
+        self.chk_enable_highlight = wx.CheckBox(box, label="啟用封包突顯")
+        self.chk_enable_highlight.SetValue(True)  # 預設開啟
+        self.chk_enable_highlight.Bind(wx.EVT_CHECKBOX, self.on_highlight_toggled)
+
+        self.chk_big_endian = wx.CheckBox(box, label="長度欄位大小數值為 Big-Endian 排列")
+        self.chk_big_endian.SetValue(False)  # 預設 Little-Endian
+
+        self.chk_decode_ascii = wx.CheckBox(box, label="轉換資料欄位為 ASCII 文字(非可列印字元以 · 替代)")
+        self.chk_decode_ascii.SetValue(False)  # 預設關閉
+
+        r1_sizer.Add(
+            self.chk_enable_highlight, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2
+        )
+        r1_sizer.AddSpacer(8)
+        r1_sizer.Add(self.chk_big_endian, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        r1_sizer.AddSpacer(8)
+        r1_sizer.Add(self.chk_decode_ascii, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+
+        # 第二排：偏移量與長度的參數輸入框
+        r2_sizer = wx.BoxSizer(wx.HORIZONTAL)
+
+        lbl_len_offset = wx.StaticText(box, label="長度欄位偏移 (Offset)：")
+        self.txt_len_offset = wx.TextCtrl(box, value="1", size=wx.Size(25, 20))
+        self.txt_len_offset.SetMaxLength(2)
+        self.bind_digits_only(self.txt_len_offset)
+
+        lbl_len_length = wx.StaticText(box, label="長度欄位大小 (Bytes)：")
+        self.txt_len_length = wx.TextCtrl(box, value="1", size=wx.Size(25, 20))
+        self.txt_len_length.SetMaxLength(2)
+        self.bind_digits_only(self.txt_len_length)
+
+        lbl_payload_offset = wx.StaticText(box, label="資料欄位偏移 (Offset)：")
+        self.txt_payload_offset = wx.TextCtrl(box, value="3", size=wx.Size(25, 20))
+        self.txt_payload_offset.SetMaxLength(2)
+        self.bind_digits_only(self.txt_payload_offset)
+
+        r2_sizer.Add(lbl_len_offset, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        r2_sizer.Add(self.txt_len_offset, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        r2_sizer.AddSpacer(8)
+
+        r2_sizer.Add(lbl_len_length, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        r2_sizer.Add(self.txt_len_length, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        r2_sizer.AddSpacer(8)
+
+        r2_sizer.Add(lbl_payload_offset, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        r2_sizer.Add(self.txt_payload_offset, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+
+        # 第三排：封包突顯設定快速鍵按鈕
+        r3_sizer = wx.BoxSizer(wx.HORIZONTAL)
+
+        lbl_highlight_shortcut = wx.StaticText(box, label="突顯設定快速鍵：")
+        r3_sizer.Add(lbl_highlight_shortcut, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+
+        self.apply_airoha_usb_btn = wx.Button(box, label="Airoha USB")
+        self.apply_airoha_usb_btn.Bind(wx.EVT_BUTTON, self.on_btn_apply_airoha_usb)
+
+        self.apply_airoha_race_btn = wx.Button(box, label="Airoha RACE")
+        self.apply_airoha_race_btn.Bind(wx.EVT_BUTTON, self.on_btn_apply_airoha_race)
+
+        self.apply_valkyrie_t3_btn = wx.Button(box, label="Valkyrie T3")
+        self.apply_valkyrie_t3_btn.Bind(wx.EVT_BUTTON, self.on_btn_apply_valkyrie_t3)
+
+        r3_sizer.Add(
+            self.apply_airoha_usb_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2
+        )
+        r3_sizer.Add(
+            self.apply_airoha_race_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2
+        )
+        r3_sizer.Add(
+            self.apply_valkyrie_t3_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2
+        )
+
+        sizer.Add(r1_sizer, 0, wx.EXPAND)
+        sizer.Add(r2_sizer, 0, wx.EXPAND)
+        sizer.Add(r3_sizer, 0, wx.EXPAND)
+        return sizer
+
+    def _build_log_section(self, parent):
+        """4. 日誌輸出與保存"""
+        box = wx.StaticBox(parent, label="<4> 日誌輸出與保存")
+        sizer = wx.StaticBoxSizer(box, wx.VERTICAL)
+
+        # 標題列與 Clear / Save 按鈕
+        r4_sizer = wx.BoxSizer(wx.HORIZONTAL)
+
+        lbl_log = wx.StaticText(box, label="輸出日誌：")
+        r4_sizer.Add(lbl_log, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        r4_sizer.AddStretchSpacer(1)
+
+        self.clear_log_btn = wx.Button(box, label="Clear Log")
+        self.clear_log_btn.Bind(wx.EVT_BUTTON, self.on_btn_clear_log)
+
+        self.save_log_btn = wx.Button(box, label="Save Log")
+        self.save_log_btn.Bind(wx.EVT_BUTTON, self.on_btn_save_log)
+
+        r4_sizer.Add(self.clear_log_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        r4_sizer.Add(self.save_log_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+
+        sizer.Add(r4_sizer, 0, wx.EXPAND)
+
+        # Log 文字顯示區域 (RichTextCtrl)，預留頂部邊距避免首行被裁切
+        self.log_text = rt.RichTextCtrl(
+            box,
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.HSCROLL,
+            size=wx.Size(-1, 140),
+        )
+        self.log_text.SetMinSize(wx.Size(-1, 120))
+
+        # 直接對 RichTextCtrl 設定 Margins
+        self.log_text.SetMargins(4, 0)
+
+        font = wx.Font(10, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
+        font.SetFaceName("Consolas")  # 設定字型為等寬字型
+        self.log_text.SetFont(font)
+
+        sizer.Add(self.log_text, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM, 2)
+        return sizer
 
     def _auto_fit_window(self, prev_panel_height: int = 0):
         """依目前動態 command_type 面板高度重算視窗高度，避免多次載入造成高度累加"""
@@ -728,9 +921,9 @@ class USBHIDFrame(wx.Frame):
             chk.Bind(wx.EVT_CHECKBOX, _on_chk)
             combo.Bind(wx.EVT_COMBOBOX, _on_cmb)
 
-            row_sizer.Add(chk, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-            row_sizer.Add(combo, 1, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-            self.dynamic_cmd_sizer.Add(row_sizer, 0, wx.EXPAND)
+            row_sizer.Add(chk, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 1)
+            row_sizer.Add(combo, 1, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 1)
+            self.dynamic_cmd_sizer.Add(row_sizer, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, 1)
 
         self._auto_fit_window(prev_panel_height=prev_panel_height)
 
@@ -771,174 +964,6 @@ class USBHIDFrame(wx.Frame):
             self.active_single_cmd = (row_info["type"], cmd_name, cmd_hex)
             self.hex_input.SetValue(cmd_hex)
         event.Skip()
-
-    def _build_data_section(self, parent):
-        """3. HEX 資料輸入與 Report ID 自動轉置設定區塊"""
-        sizer = wx.BoxSizer(wx.VERTICAL)
-
-        self.input_label = wx.StaticText(parent, label="HEX 資料輸入 (未滿長度自動補 0x00，超過則阻擋)")
-        sizer.Add(self.input_label, 0, wx.TOP | wx.BOTTOM, 2)
-
-        self.hex_input = wx.TextCtrl(parent, style=wx.TE_MULTILINE | wx.TE_BESTWRAP, size=wx.Size(-1, 36))
-        self.hex_input.SetHint("例如: 00 01 02 03 或 06 06 00 05 5A 02 00 23 2F")
-        self.bind_hex_only(self.hex_input, allow_space=True)
-        sizer.Add(self.hex_input, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, 2)
-
-        convert_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        self.chk_auto_convert = wx.CheckBox(parent, label="啟用 Get Report 封包自動轉換 Report ID:")
-        self.chk_auto_convert.SetValue(False)
-        self.chk_auto_convert.Bind(wx.EVT_CHECKBOX, self.on_convert_toggled)
-
-        convert_label = wx.StaticText(parent, label="0x")
-        self.get_report_id_input = wx.TextCtrl(parent, value="07", size=wx.Size(25, -1))
-        self.get_report_id_input.SetMaxLength(2)
-        self.bind_hex_only(self.get_report_id_input, allow_space=False)
-
-        self.chk_clear_airoha = wx.CheckBox(parent, label="清除 Airoha 系統類通知封包(Airoha IC 建議勾選)")
-        self.chk_clear_airoha.SetValue(False)
-
-        convert_sizer.Add(self.chk_auto_convert, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        convert_sizer.Add(convert_label, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        convert_sizer.Add(self.get_report_id_input, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-        convert_sizer.AddSpacer(10)
-        convert_sizer.Add(self.chk_clear_airoha, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-
-        sizer.Add(convert_sizer, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, 2)
-        return sizer
-
-    def _build_action_section(self, parent):
-        """4. Set/Get Feature 及 Set/Get Report 獨立操作按鈕區塊 (4個按鈕)"""
-        sizer = wx.BoxSizer(wx.HORIZONTAL)
-
-        self.set_feature_btn = wx.Button(parent, label="Set Feature")
-        self.set_feature_btn.Bind(wx.EVT_BUTTON, self.on_btn_set_feature)
-
-        self.get_feature_btn = wx.Button(parent, label="Get Feature")
-        self.get_feature_btn.Bind(wx.EVT_BUTTON, self.on_btn_get_feature)
-
-        self.set_report_btn = wx.Button(parent, label="Set Report")
-        self.set_report_btn.Bind(wx.EVT_BUTTON, self.on_btn_set_report)
-
-        self.get_report_btn = wx.Button(parent, label="Get Report")
-        self.get_report_btn.Bind(wx.EVT_BUTTON, self.on_btn_get_report)
-
-        btn_list = [self.set_feature_btn, self.get_feature_btn, self.set_report_btn, self.get_report_btn]
-        for idx, btn in enumerate(btn_list):
-            flag = wx.TOP | wx.BOTTOM | (wx.RIGHT if idx < len(btn_list) - 1 else 0)
-            sizer.Add(btn, 1, flag, 4)
-
-        return sizer
-
-    def _build_log_section(self, parent):
-        """5. 通訊日誌顯示與匯出控制區塊"""
-        sizer = wx.BoxSizer(wx.VERTICAL)
-
-        # 第一排：三個 CheckBox 開關
-        r1_sizer = wx.BoxSizer(wx.HORIZONTAL)
-
-        self.chk_enable_highlight = wx.CheckBox(parent, label="啟用封包高亮設定")
-        self.chk_enable_highlight.SetValue(True)  # 預設開啟
-        self.chk_enable_highlight.Bind(wx.EVT_CHECKBOX, self.on_highlight_toggled)
-
-        self.chk_big_endian = wx.CheckBox(parent, label="長度欄位大小數值為 Big-Endian 排列")
-        self.chk_big_endian.SetValue(False)  # 預設 Little-Endian
-
-        self.chk_decode_ascii = wx.CheckBox(parent, label="轉換資料欄位為 ASCII 文字(非可列印字元以 · 替代)")
-        self.chk_decode_ascii.SetValue(False)  # 預設關閉
-
-        r1_sizer.Add(self.chk_enable_highlight, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-        r1_sizer.AddSpacer(10)
-        r1_sizer.Add(self.chk_big_endian, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-        r1_sizer.AddSpacer(10)
-        r1_sizer.Add(self.chk_decode_ascii, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-
-        # 第二排：偏移量與長度的參數輸入框
-        r2_sizer = wx.BoxSizer(wx.HORIZONTAL)
-
-        lbl_len_offset = wx.StaticText(parent, label="長度欄位偏移 (Offset)：")
-        self.txt_len_offset = wx.TextCtrl(parent, value="1", size=wx.Size(25, -1))
-        self.txt_len_offset.SetMaxLength(2)
-        self.bind_digits_only(self.txt_len_offset)
-
-        lbl_len_length = wx.StaticText(parent, label="長度欄位大小 (Bytes)：")
-        self.txt_len_length = wx.TextCtrl(parent, value="1", size=wx.Size(25, -1))
-        self.txt_len_length.SetMaxLength(2)
-        self.bind_digits_only(self.txt_len_length)
-
-        lbl_payload_offset = wx.StaticText(parent, label="資料欄位偏移 (Offset)：")
-        self.txt_payload_offset = wx.TextCtrl(parent, value="3", size=wx.Size(25, -1))
-        self.txt_payload_offset.SetMaxLength(2)
-        self.bind_digits_only(self.txt_payload_offset)
-
-        r2_sizer.Add(lbl_len_offset, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        r2_sizer.Add(self.txt_len_offset, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-        r2_sizer.AddSpacer(10)
-
-        r2_sizer.Add(lbl_len_length, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        r2_sizer.Add(self.txt_len_length, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-        r2_sizer.AddSpacer(10)
-
-        r2_sizer.Add(lbl_payload_offset, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        r2_sizer.Add(self.txt_payload_offset, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-
-        # 第三排：封包高亮設定快速鍵按鈕
-        r3_sizer = wx.BoxSizer(wx.HORIZONTAL)
-
-        lbl_highlight_shortcut = wx.StaticText(parent, label="高亮設定快速鍵：")
-        r3_sizer.Add(lbl_highlight_shortcut, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-
-        self.apply_airoha_usb_btn = wx.Button(parent, label="Airoha USB")
-        self.apply_airoha_usb_btn.Bind(wx.EVT_BUTTON, self.on_btn_apply_airoha_usb)
-
-        self.apply_airoha_race_btn = wx.Button(parent, label="Airoha RACE")
-        self.apply_airoha_race_btn.Bind(wx.EVT_BUTTON, self.on_btn_apply_airoha_race)
-
-        self.apply_valkyrie_t3_btn = wx.Button(parent, label="Valkyrie T3")
-        self.apply_valkyrie_t3_btn.Bind(wx.EVT_BUTTON, self.on_btn_apply_valkyrie_t3)
-
-        r3_sizer.Add(self.apply_airoha_usb_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        r3_sizer.Add(self.apply_airoha_race_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        r3_sizer.Add(self.apply_valkyrie_t3_btn, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-
-        # 第四排：Log 標題與 Clear / Save 按鈕
-        r4_sizer = wx.BoxSizer(wx.HORIZONTAL)
-
-        lbl_log = wx.StaticText(parent, label="輸出日誌：")
-        r4_sizer.Add(lbl_log, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-        r4_sizer.AddStretchSpacer(1)
-
-        self.clear_log_btn = wx.Button(parent, label="Clear Log")
-        self.clear_log_btn.Bind(wx.EVT_BUTTON, self.on_btn_clear_log)
-
-        self.save_log_btn = wx.Button(parent, label="Save Log")
-        self.save_log_btn.Bind(wx.EVT_BUTTON, self.on_btn_save_log)
-
-        r4_sizer.Add(self.clear_log_btn, 0, wx.TOP | wx.BOTTOM | wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        r4_sizer.Add(self.save_log_btn, 0, wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
-
-        # 組裝主 Sizer
-        sizer.Add(r1_sizer, 0, wx.EXPAND)
-        sizer.Add(r2_sizer, 0, wx.EXPAND)
-        sizer.Add(r3_sizer, 0, wx.EXPAND)
-        sizer.Add(r4_sizer, 0, wx.EXPAND)
-
-        # Log 文字顯示區域 (RichTextCtrl)，放大最小高度並預留頂部邊距避免首行被裁切
-        self.log_text = rt.RichTextCtrl(
-            parent,
-            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.HSCROLL,
-            size=wx.Size(-1, 210),
-        )
-        self.log_text.SetMinSize(wx.Size(-1, 200))
-
-        # 直接對 RichTextCtrl 設定 Margins
-        self.log_text.SetMargins(4, 0)
-
-        font = wx.Font(10, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
-        font.SetFaceName("Consolas")  # 設定字型為等寬字型
-        self.log_text.SetFont(font)
-
-        sizer.Add(self.log_text, 1, wx.EXPAND | wx.TOP | wx.BOTTOM, 2)
-        return sizer
 
     # ---------------------------------------------------------------------------
     # 按鈕與控制項事件處理
@@ -1005,7 +1030,7 @@ class USBHIDFrame(wx.Frame):
         self.get_report_id_input.Enable(self.chk_auto_convert.IsChecked() and not self.is_batch_running)
 
     def on_highlight_toggled(self, event):
-        """封包資料結構參數 (偏移/大小/Big-Endian) 維持獨立可調，不與高亮開關強制連動"""
+        """封包資料結構參數 (偏移/大小/Big-Endian) 維持獨立可調，不與突顯開關強制連動"""
         event.Skip()
 
     # ---------------------------------------------------------------------------
@@ -1187,7 +1212,7 @@ class USBHIDFrame(wx.Frame):
 
     def log_payload(self, prefix_title, raw_bytes, total_caps_len, direction="->"):
         """
-        將收發的 HEX 封包寫入 Log (支援高亮、單色模式與資料欄位轉文字)
+        將收發的 HEX 封包寫入 Log (支援突顯、單色模式與資料欄位轉文字)
         """
 
         def _do_write():
@@ -1219,14 +1244,14 @@ class USBHIDFrame(wx.Frame):
             payload_end_idx = payload_start_idx + payload_len
 
             # ------------------------------------------------------------------
-            # 情境 A：未啟用高亮 -> 直接輸出單色 HEX 字串
+            # 情境 A：未啟用突顯 -> 直接輸出單色 HEX 字串
             # ------------------------------------------------------------------
             if not self.chk_enable_highlight.IsChecked():
                 hex_str = raw_bytes.hex(" ").upper()
                 self.log_text.WriteText(hex_str + "\n")
             else:
                 # --------------------------------------------------------------
-                # 情境 B：啟用高亮 -> 進行 Length Field (紅) 與 Payload (藍) 解析輸出
+                # 情境 B：啟用突顯 -> 進行 Length Field (紅) 與 Payload (藍) 解析輸出
                 # --------------------------------------------------------------
                 chunks: list[tuple[wx.Colour, str]] = []
                 current_color: wx.Colour = wx.BLACK
@@ -2178,7 +2203,7 @@ class USBHIDFrame(wx.Frame):
 # 主程式進入點
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    myappid = "neilxia.usbhidtool.wx.1.3.6"
+    myappid = "neilxia.usbhidtool.wx.1.3.7"
     app_version = extract_version_from_appid(myappid)
 
     try:
