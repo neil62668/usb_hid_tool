@@ -192,7 +192,7 @@ def parse_airoha_stuck_packets(raw_bytes: bytes, extract_valid_response_only: bo
     has_attached_5d = False
 
     while cursor < data_end - 3:
-        if raw_bytes[cursor] == 0x05 and raw_bytes[cursor + 1] in (0x5B, 0x5D):
+        if raw_bytes[cursor] == 0x05 and raw_bytes[cursor + 1] in (0x5B, 0x5C, 0x5D):
             rcmd_start = cursor
             type_byte = raw_bytes[cursor + 1]
 
@@ -205,6 +205,11 @@ def parse_airoha_stuck_packets(raw_bytes: bytes, extract_valid_response_only: bo
             rcmd_total_size = 4 + payload_and_id_len
 
             if rcmd_start + rcmd_total_size <= data_end:
+                if type_byte == 0x5C:
+                    # 0x5C 為事件/通知區塊，跳過不干擾後續 0x5B 定位
+                    cursor = rcmd_start + rcmd_total_size
+                    continue
+
                 # 擷取完整的 RCMD 區塊
                 rcmd_block = raw_bytes[rcmd_start : rcmd_start + rcmd_total_size]
 
@@ -529,8 +534,17 @@ class USBHIDFrame(wx.Frame):
         self.load_cmd_btn.Bind(wx.EVT_BUTTON, self.on_btn_load_cmd)
 
         self.cmd_file_label = wx.StaticText(box, label="-- 請先載入命令清單 (JSON) --")
+        self.select_all_cmd_btn = wx.Button(box, label="全部勾選")
+        self.select_all_cmd_btn.Bind(wx.EVT_BUTTON, self.on_btn_select_all_cmd)
+        self.deselect_all_cmd_btn = wx.Button(box, label="取消全選")
+        self.deselect_all_cmd_btn.Bind(wx.EVT_BUTTON, self.on_btn_deselect_all_cmd)
+
         top_sizer.Add(self.load_cmd_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
         top_sizer.Add(self.cmd_file_label, 1, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        top_sizer.Add(self.select_all_cmd_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2)
+        top_sizer.Add(
+            self.deselect_all_cmd_btn, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.ALIGN_CENTER_VERTICAL, 2
+        )
 
         # 動態區：未載入清單時維持空高度（0 列），載入後依有效 command_type 數量自動產生每排 (wx.CheckBox + wx.ComboBox)
         self.dynamic_cmd_panel = wx.Panel(box)
@@ -1354,6 +1368,22 @@ class USBHIDFrame(wx.Frame):
         """檢查是否有至少一個 command_type CheckBox 被勾選且含有有效命令"""
         return any(row["checkbox"].IsChecked() and len(row["commands"]) > 0 for row in self.dynamic_cmd_rows)
 
+    def _set_all_dynamic_cmd_checked(self, checked: bool):
+        """批次勾選或取消所有動態產生的命令分類 CheckBox"""
+        for row in self.dynamic_cmd_rows:
+            if len(row["commands"]) > 0:
+                row["checkbox"].SetValue(checked)
+                self._sync_dynamic_checkbox_label(row)
+        self.update_ui_state(preserve_batch_actions=True)
+
+    def on_btn_select_all_cmd(self, event):
+        """全部勾選動態產生的命令分類"""
+        self._set_all_dynamic_cmd_checked(True)
+
+    def on_btn_deselect_all_cmd(self, event):
+        """取消全選動態產生的命令分類"""
+        self._set_all_dynamic_cmd_checked(False)
+
     def _set_dynamic_rows_enabled(self, enabled: bool):
         """同步啟用/停用所有動態產生的 CheckBox 與 ComboBox"""
         for row in self.dynamic_cmd_rows:
@@ -1367,6 +1397,10 @@ class USBHIDFrame(wx.Frame):
         has_checked_group = self._has_any_checked_cmd_type()
 
         self.load_cmd_btn.Enable(is_connected and not self.is_batch_running)
+        has_dynamic_cmds = any(len(row["commands"]) > 0 for row in self.dynamic_cmd_rows)
+        can_toggle_all_cmds = is_connected and not self.is_batch_running and has_dynamic_cmds
+        self.select_all_cmd_btn.Enable(can_toggle_all_cmds)
+        self.deselect_all_cmd_btn.Enable(can_toggle_all_cmds)
         self.action_delay_input.Enable(is_connected and not self.is_batch_running)
         self.interrupt_btn.Enable(is_connected and not self.is_batch_running)
 
@@ -1557,7 +1591,7 @@ class USBHIDFrame(wx.Frame):
             for err in errors:
                 self.log(f"[命令格式錯誤] {err}")
 
-            self._refresh_run_all_btn_state()
+            self.update_ui_state(preserve_batch_actions=True)
 
             if errors:
                 summary_lines = errors[:10]
@@ -1585,7 +1619,7 @@ class USBHIDFrame(wx.Frame):
             self._render_empty_dynamic_placeholder()
             self.active_single_cmd = None
             self.cmd_file_label.SetLabel(f"載入失敗：{cmd_filename}")
-            self._refresh_run_all_btn_state()
+            self.update_ui_state(preserve_batch_actions=True)
             self.log(f"[錯誤] 載入命令清單檔案失敗: {str(e)}")
             wx.MessageBox(f"讀取或解析 JSON 失敗:\n{e}", "錯誤", wx.OK | wx.ICON_ERROR, self)
 
@@ -1676,6 +1710,9 @@ class USBHIDFrame(wx.Frame):
 
                 wx.Yield()
                 time.sleep(0.01)
+
+            if total_sub_cleared > 0:
+                time.sleep(0.03)
 
         except Exception as e:
             self.log(f"[警告] 清除 Airoha 系統類通知封包過程發生例外: {str(e)}")
@@ -2131,28 +2168,102 @@ class USBHIDFrame(wx.Frame):
             request_bytes = self._prepare_payload(self.dev_caps_i_len, override_report_id=target_report_id)
             report_id = request_bytes[0]
 
-            success, res = win32_get_input_report(self.connected_path, request_bytes, self.dev_caps_i_len)
+            max_retries = 10 if self.chk_clear_airoha.IsChecked() else 1
+            max_zero_retries = 9 if self.chk_clear_airoha.IsChecked() else 0
+            zero_retry_count = 0
+            retry_delay_sec = 0.1
+            success = False
+            res = b""
+            recv_bytes = b""
+            valid_sub_packets: list[bytes] = []
+            has_5c_or_stale = False
+            is_all_zero_buf = False
+            cached_5b_pkt: bytes | None = None
+
+            attempt = 0
+            while attempt < max_retries:
+                attempt += 1
+                success, res = win32_get_input_report(self.connected_path, request_bytes, self.dev_caps_i_len)
+                if not success or not isinstance(res, bytes):
+                    break
+
+                recv_bytes = res
+                if not self.chk_clear_airoha.IsChecked():
+                    break
+
+                is_all_zero_buf = len(recv_bytes) <= 1 or all(b == 0 for b in recv_bytes[1:])
+                valid_sub_packets = parse_airoha_stuck_packets(recv_bytes, extract_valid_response_only=True)
+                has_payload_5b = any(len(pkt) > 7 for pkt in valid_sub_packets)
+                if has_payload_5b:
+                    cached_5b_pkt = next((pkt for pkt in valid_sub_packets if len(pkt) > 7), valid_sub_packets[0])
+                    has_5c_or_stale = False
+                    break
+
+                has_5b_only = any(
+                    recv_bytes[i] == 0x05 and recv_bytes[i + 1] == 0x5B for i in range(len(recv_bytes) - 1)
+                )
+                has_5c_event = any(
+                    recv_bytes[i] == 0x05 and recv_bytes[i + 1] == 0x5C for i in range(len(recv_bytes) - 1)
+                )
+                has_5d_notify = any(
+                    recv_bytes[i] == 0x05 and recv_bytes[i + 1] == 0x5D for i in range(len(recv_bytes) - 1)
+                )
+                has_stale_fragment = (
+                    (not is_all_zero_buf)
+                    and (not has_5b_only)
+                    and (has_5c_event or has_5d_notify or not valid_sub_packets)
+                )
+                has_5c_or_stale = has_5c_event or has_stale_fragment
+
+                can_retry_zero = False
+                if is_all_zero_buf:
+                    if zero_retry_count < max_zero_retries:
+                        zero_retry_count += 1
+                        can_retry_zero = True
+
+                should_retry = (attempt < max_retries) and (
+                    has_5b_only or has_stale_fragment or (is_all_zero_buf and can_retry_zero)
+                )
+                if should_retry:
+                    if is_all_zero_buf:
+                        reason = f"全零緩衝區 (第 {zero_retry_count}/{max_zero_retries} 次，裝置尚未吐出 0x5B)"
+                    elif has_5b_only:
+                        reason = "不完整/無 payload 的 0x5B 回應"
+                    else:
+                        reason = "0x5C 事件/殘留緩衝"
+                    self.log(
+                        f"[Get Report Retry] 第 {attempt} 次收到{reason}，將於 "
+                        f"{int(retry_delay_sec * 1000)}ms 後排空 0x5C/0x5D 並重試..."
+                    )
+                    wx.Yield()
+                    time.sleep(retry_delay_sec)
+                    self._clear_airoha_extra_packets_if_needed()
 
             if success:
                 # 告訴靜態分析器此時 res 必為 bytes
                 assert isinstance(res, bytes)
-                recv_bytes = res
+                if not valid_sub_packets and cached_5b_pkt is not None:
+                    valid_sub_packets = [cached_5b_pkt]
+
                 ret_report_id = recv_bytes[0] if len(recv_bytes) > 0 else 0x00
 
                 # 檢查收到的原始資料中是否包含 0x5B (正牌 Response)
                 has_5b_response = any(
                     recv_bytes[i] == 0x05 and recv_bytes[i + 1] == 0x5B for i in range(len(recv_bytes) - 1)
-                )
+                ) or bool(valid_sub_packets)
 
                 # 只有勾選清除 Airoha 系統類通知封包時才進行切開與狀態判斷
                 if self.chk_clear_airoha.IsChecked():
-                    # 如果整包完全沒有 0x5B，且包含 0x5D 通知，代表這是一次「斷線/無回應」的錯誤狀態
-                    if not has_5b_response and any(
-                        recv_bytes[i] == 0x05 and recv_bytes[i + 1] == 0x5D for i in range(len(recv_bytes) - 1)
-                    ):
-                        self.log("[警告] 未收到代表正確回應的 0x5B 封包！請檢查目標裝置是否已進入睡眠或斷線。")
+                    if not has_5b_response:
+                        if is_all_zero_buf:
+                            self.log("[警告] 緩衝區全零，尚未吐出 0x5B 回應；請稍後重試或檢查裝置佇列。")
+                        elif has_5c_or_stale:
+                            self.log("[警告] 收到 0x5C 事件或殘留緩衝，尚未吐出 0x5B 回應；請稍後重試或檢查裝置佇列。")
+                        elif any(
+                            recv_bytes[i] == 0x05 and recv_bytes[i + 1] == 0x5D for i in range(len(recv_bytes) - 1)
+                        ):
+                            self.log("[警告] 未收到代表正確回應的 0x5B 封包！請檢查目標裝置是否已進入睡眠或斷線。")
 
-                    valid_sub_packets = parse_airoha_stuck_packets(recv_bytes, extract_valid_response_only=True)
                     if valid_sub_packets:
                         for idx, sub_pkt in enumerate(valid_sub_packets, 1):
                             sub_type = sub_pkt[4] if len(sub_pkt) > 4 else 0x00
@@ -2203,7 +2314,7 @@ class USBHIDFrame(wx.Frame):
 # 主程式進入點
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    myappid = "neilxia.usbhidtool.wx.1.3.7"
+    myappid = "neilxia.usbhidtool.wx.1.3.8"
     app_version = extract_version_from_appid(myappid)
 
     try:
